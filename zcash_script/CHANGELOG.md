@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Migrated to `sha2 0.11`, `ripemd 0.2` and `sha1 0.11`.
 - `pattern::pay_to_script_hash` and `descriptor::sh` now return a `Result`, failing for redeem scripts
   longer than 520 bytes, which a P2SH spend cannot push.
 - `pattern::push_pubkey`, and the builders that use it, reject public keys that are not 33 bytes
