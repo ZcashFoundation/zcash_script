@@ -43,9 +43,9 @@ bindgen = { version = ">= 0.71", default-features = false, features = ["runtime"
 cc = { version = ">= 1.2.11", features = ["parallel"] }
 
 # Digests
-ripemd = { version = "0.1", default-features = false }
-sha1 = { version = "0.10", default-features = false }
-sha2 = { version = "0.10", default-features = false }
+ripemd = { version = "0.2", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 # Encodings
 bitflags = "2.8"
