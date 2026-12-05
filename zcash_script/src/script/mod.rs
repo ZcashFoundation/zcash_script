@@ -252,6 +252,7 @@ impl<T: Into<opcode::PossiblyBad> + opcode::Evaluable + Clone> Evaluable for Com
                 &Code(self.to_bytes()),
                 stack,
                 checker,
+                None,
             ),
             n => Err(Error::ScriptSize(Some(n))),
         }
@@ -418,6 +419,7 @@ impl Evaluable for Code {
                 self,
                 stack,
                 checker,
+                None,
             ),
             n => Err(Error::ScriptSize(Some(n))),
         }
