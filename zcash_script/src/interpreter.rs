@@ -81,6 +81,10 @@ pub enum Error {
     #[error("signature hash type is not SIGHASH_ALL")]
     SigHashNotAll,
 
+    /// A PQ signature had a length other than its scheme's fixed one.
+    #[error("invalid PQ signature length")]
+    PqSignatureSize,
+
     /// The PQ evaluator bounds bytes as well as the legacy item count.
     #[error("PQ script stack byte limit exceeded")]
     StackBytes,
@@ -152,7 +156,6 @@ impl From<signature::Error> for Error {
     }
 }
 
-#[cfg(feature = "signature-validation")]
 /// Threshold for lock_time: below this value it is interpreted as block number,
 /// otherwise as UNIX timestamp.
 const LOCKTIME_THRESHOLD: i64 = 500_000_000; // Tue Nov  5 00:53:20 1985 UTC
@@ -257,7 +260,9 @@ impl SignatureChecker for NullSignatureChecker {
 
 /// A signature checker that uses a callback to get necessary information about the transaction
 /// involved.
-#[cfg(feature = "signature-validation")]
+///
+/// The type and its lock-time rule are available without `signature-validation`, for checkers
+/// that verify other signature schemes; only its ECDSA [`SignatureChecker`] impl needs it.
 #[derive(Copy, Clone)]
 pub struct CallbackTransactionSignatureChecker<'a> {
     /// The callback to be used to calculate the sighash.
@@ -577,6 +582,14 @@ impl SignatureChecker for CallbackTransactionSignatureChecker<'_> {
     }
 
     fn check_lock_time(&self, lock_time: i64) -> bool {
+        CallbackTransactionSignatureChecker::check_lock_time(self, lock_time)
+    }
+}
+
+impl CallbackTransactionSignatureChecker<'_> {
+    /// Whether `lock_time`, from `CHECKLOCKTIMEVERIFY`, is satisfied by this input: it is the
+    /// same kind of lock time as the transaction's and no later, and the input is not final.
+    pub fn check_lock_time(&self, lock_time: i64) -> bool {
         // There are two kinds of nLockTime: lock-by-blockheight
         // and lock-by-blocktime, distinguished by whether
         // nLockTime < LOCKTIME_THRESHOLD.
