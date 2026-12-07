@@ -10,17 +10,21 @@ use alloc::{vec, vec::Vec};
 use core::{cell::Cell, num::NonZeroUsize};
 
 use super::{
-    eval_script, signature_check_count, CheckBudget, Error, SignatureChecker, MAX_INPUT_CHECKS,
-    OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
+    eval_script, signature_check_count, CheckBudget, Error, SchemeSizes, SignatureChecker,
+    MAX_INPUT_CHECKS, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
 };
 use crate::{
     interpreter::{self, Flags},
     script,
 };
 
-/// The stand-in signature size: what each check costs.
+/// The stand-in signature size, without its hash type byte: what each check costs.
 const SIG: usize = 100;
 const KEY: usize = 4;
+const SIZES: SchemeSizes = SchemeSizes {
+    public_key_bytes: KEY,
+    signature_bytes: NonZeroUsize::MIN.saturating_add(SIG - 1),
+};
 
 // The PQ checking opcodes, which the comments below call by these short names.
 const CHECKSIG: u8 = OP_CHECKPQSIG;
@@ -61,17 +65,10 @@ impl SignatureChecker for Signer {
         public_key: &[u8],
         _: &script::Code,
     ) -> Result<bool, interpreter::Error> {
-        if public_key.len() != KEY {
-            return Err(interpreter::Error::PubKeyType);
-        }
-        if signature.is_empty() {
-            return Ok(false);
-        }
+        // The evaluator decides declines and wrong sizes itself, before any check reaches here.
+        assert_eq!((signature.len(), public_key.len()), (SIG + 1, KEY));
         self.checks.set(self.checks.get() + 1);
-        Ok(signature.len() == SIG
-            && signature[..SIG - 1]
-                .iter()
-                .all(|byte| *byte == public_key[0]))
+        Ok(signature[..SIG].iter().all(|byte| *byte == public_key[0]))
     }
 
     fn check_lock_time(&self, _: i64) -> bool {
@@ -85,7 +82,7 @@ fn key(id: u8) -> Vec<u8> {
 
 /// A valid signature by `key(id)`, naming `SIGHASH_ALL`.
 fn sig(id: u8) -> Vec<u8> {
-    let mut signature = vec![id; SIG - 1];
+    let mut signature = vec![id; SIG];
     signature.push(SIGHASH_ALL);
     signature
 }
@@ -124,7 +121,7 @@ fn run(arguments: &[Vec<u8>], body: &[u8]) -> (Result<bool, Error>, usize) {
     let input: Vec<u8> = arguments.iter().flat_map(|item| push(item)).collect();
     let budget = budget(arguments, body);
     let signer = Signer::new();
-    let result = eval_script(&input, &script::Code(body.to_vec()), &signer, budget);
+    let result = eval_script(&input, &script::Code(body.to_vec()), SIZES, &signer, budget);
     (result, signer.checks.get())
 }
 
@@ -132,7 +129,7 @@ fn run(arguments: &[Vec<u8>], body: &[u8]) -> (Result<bool, Error>, usize) {
 fn budget(arguments: &[Vec<u8>], body: &[u8]) -> CheckBudget {
     let input_bytes =
         arguments.iter().map(|item| push(item).len()).sum::<usize>() + push(body).len();
-    CheckBudget::new(input_bytes, NonZeroUsize::new(SIG).unwrap())
+    CheckBudget::new(input_bytes, SIZES.signature_bytes)
 }
 
 fn failed_with(result: &Result<bool, Error>, expected: interpreter::Error) -> bool {
@@ -200,7 +197,7 @@ fn a_k_of_n_runs_exactly_k_checks_up_to_the_input_cap() {
 fn no_input_runs_more_than_twenty_checks_however_large() {
     // The spec's cap: min(floor(L / signature size), 20).
     assert_eq!(MAX_INPUT_CHECKS, 20);
-    let per_check = NonZeroUsize::new(SIG).unwrap();
+    let per_check = SIZES.signature_bytes;
     assert_eq!(
         CheckBudget::new(19 * SIG + SIG - 1, per_check).max_checks(),
         19
@@ -618,10 +615,11 @@ fn a_refused_hash_type_is_reported_after_the_budget_charge() {
     *renamed.last_mut().unwrap() = 0x81;
     let run_with = |input_bytes| {
         let signer = Signer::new();
-        let budget = CheckBudget::new(input_bytes, NonZeroUsize::new(SIG).unwrap());
+        let budget = CheckBudget::new(input_bytes, SIZES.signature_bytes);
         let result = eval_script(
             &push(&renamed),
             &script::Code(body.clone()),
+            SIZES,
             &signer,
             budget,
         );
@@ -684,4 +682,67 @@ fn the_neighbours_of_the_pq_opcodes_are_not_defined() {
     }
     // An unknown byte in a branch that never runs is harmless, as in legacy scripts.
     assert_eq!(run(&[], &[0x00, IF, 0xbd, ENDIF, number(1)]), (Ok(true), 0));
+}
+
+/// The evaluator, not the caller's checker, holds every key and signature to the scheme's
+/// sizes, so even a checker that accepts everything cannot admit a wrong-sized one.
+#[test]
+fn the_scheme_sizes_hold_whatever_the_checker_accepts() {
+    struct AcceptsEverything;
+    impl SignatureChecker for AcceptsEverything {
+        fn check_signature(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &script::Code,
+        ) -> Result<bool, interpreter::Error> {
+            Ok(true)
+        }
+
+        fn check_lock_time(&self, _: i64) -> bool {
+            false
+        }
+    }
+    let run_lenient = |signature: Vec<u8>, key_bytes: usize| {
+        // <key> CHECKSIG, then NOT for a decline, so that only the size rules can fail it.
+        let mut body = push(&vec![1; key_bytes]);
+        body.push(CHECKSIG);
+        if signature.is_empty() {
+            body.push(NOT);
+        }
+        let arguments = [signature];
+        eval_script(
+            &push(&arguments[0]),
+            &script::Code(body.clone()),
+            SIZES,
+            &AcceptsEverything,
+            budget(&arguments, &body),
+        )
+    };
+    assert_eq!(run_lenient(vec![], KEY), Ok(true));
+    assert_eq!(run_lenient(sig(1), KEY), Ok(true));
+    for key_bytes in [0, KEY - 1, KEY + 1] {
+        for signature in [vec![], sig(1)] {
+            assert!(
+                failed_with(
+                    &run_lenient(signature.clone(), key_bytes),
+                    interpreter::Error::PubKeyType
+                ),
+                "a {key_bytes}-byte key with a {}-byte signature",
+                signature.len()
+            );
+        }
+    }
+    // One byte either side; much shorter, and the input could not pay for the check.
+    for signature_bytes in [SIG - 1, SIG + 1] {
+        let mut signature = vec![1; signature_bytes];
+        signature.push(SIGHASH_ALL);
+        assert!(
+            failed_with(
+                &run_lenient(signature, KEY),
+                interpreter::Error::PqSignatureSize
+            ),
+            "a {signature_bytes}-byte signature"
+        );
+    }
 }
