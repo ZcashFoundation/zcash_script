@@ -10,8 +10,9 @@ use alloc::{vec, vec::Vec};
 use core::{cell::Cell, num::NonZeroUsize};
 
 use super::{
-    eval_script, signature_check_count, CheckBudget, Error, SchemeSizes, SignatureChecker,
-    MAX_INPUT_CHECKS, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
+    eval_body, eval_script, signature_check_count, CheckBudget, Error, SchemeSizes,
+    SignatureChecker, SpendingInput, MAX_INPUT_CHECKS, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
+    OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
 };
 use crate::{
     interpreter::{self, Flags},
@@ -115,21 +116,37 @@ fn number(n: u8) -> u8 {
     0x50 + n
 }
 
-/// Runs `body` on `arguments` (bottom of the stack first), budgeted as a real input would
-/// be: the serialized arguments and the pushed body together.
+/// The input script that pushes `arguments`, bottom of the stack first, and then `body`.
+fn input_script(arguments: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
+    let mut input: Vec<u8> = arguments.iter().flat_map(|item| push(item)).collect();
+    input.extend(push(body));
+    input
+}
+
+/// Spends `body` with `arguments` (bottom of the stack first) as a real input would, returning
+/// the result and the number of checks that reached the signer.
 fn run(arguments: &[Vec<u8>], body: &[u8]) -> (Result<bool, Error>, usize) {
-    let input: Vec<u8> = arguments.iter().flat_map(|item| push(item)).collect();
-    let budget = budget(arguments, body);
     let signer = Signer::new();
-    let result = eval_script(&input, &script::Code(body.to_vec()), SIZES, &signer, budget);
+    let result = run_with(&signer, arguments, body);
     (result, signer.checks.get())
 }
 
-/// The budget of a real input carrying these arguments and this body.
-fn budget(arguments: &[Vec<u8>], body: &[u8]) -> CheckBudget {
-    let input_bytes =
-        arguments.iter().map(|item| push(item).len()).sum::<usize>() + push(body).len();
-    CheckBudget::new(input_bytes, SIZES.signature_bytes)
+/// Spends `body` with `arguments` as a real input would, checking signatures with `checker`.
+fn run_with(
+    checker: &dyn SignatureChecker,
+    arguments: &[Vec<u8>],
+    body: &[u8],
+) -> Result<bool, Error> {
+    let input = input_script(arguments, body);
+    let spend = SpendingInput::scan(&input).expect("the input scans");
+    eval_script(&spend, SIZES, checker)
+}
+
+/// The check budget of a real input carrying these arguments and this body.
+fn budget(arguments: &[Vec<u8>], body: &[u8]) -> usize {
+    SpendingInput::scan(&input_script(arguments, body))
+        .expect("the input scans")
+        .check_budget(SIZES)
 }
 
 fn failed_with(result: &Result<bool, Error>, expected: interpreter::Error) -> bool {
@@ -213,7 +230,7 @@ fn no_input_runs_more_than_twenty_checks_however_large() {
         let body = threshold(&keys, n);
         let signers: Vec<_> = (1..=n).map(Some).collect();
         let arguments = slots(&signers);
-        assert!(budget(&arguments, &body).max_checks() == MAX_INPUT_CHECKS);
+        assert!(budget(&arguments, &body) == MAX_INPUT_CHECKS);
         let (result, checks) = run(&arguments, &body);
         if passes {
             assert_eq!((result, checks), (Ok(true), 20));
@@ -294,7 +311,7 @@ fn checks_of_a_copied_signature_stop_at_the_budget() {
         // buys a few checks of its own here; with real signature sizes a script (at most
         // 10,000 bytes) is worth at most one. What it cannot do is run more checks than
         // its bytes pay for.
-        let affordable = budget(&[sig(1)], &body).max_checks();
+        let affordable = budget(&[sig(1)], &body);
         assert!(affordable < intended as usize);
         let (result, checks) = run(&[sig(1)], &body);
         assert!(failed_with(&result, interpreter::Error::PqCheckBudget));
@@ -616,7 +633,7 @@ fn a_refused_hash_type_is_reported_after_the_budget_charge() {
     let run_with = |input_bytes| {
         let signer = Signer::new();
         let budget = CheckBudget::new(input_bytes, SIZES.signature_bytes);
-        let result = eval_script(
+        let result = eval_body(
             &push(&renamed),
             &script::Code(body.clone()),
             SIZES,
@@ -710,14 +727,7 @@ fn the_scheme_sizes_hold_whatever_the_checker_accepts() {
         if signature.is_empty() {
             body.push(NOT);
         }
-        let arguments = [signature];
-        eval_script(
-            &push(&arguments[0]),
-            &script::Code(body.clone()),
-            SIZES,
-            &AcceptsEverything,
-            budget(&arguments, &body),
-        )
+        run_with(&AcceptsEverything, &[signature], &body)
     };
     assert_eq!(run_lenient(vec![], KEY), Ok(true));
     assert_eq!(run_lenient(sig(1), KEY), Ok(true));

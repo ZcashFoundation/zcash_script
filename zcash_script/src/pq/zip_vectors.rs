@@ -16,9 +16,8 @@ use core::{cell::Cell, num::NonZeroUsize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    check_tests::push, eval_script, signature_check_count, CheckBudget, Error, SchemeSizes,
-    SignatureChecker, SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
-    SIGHASH_ALL,
+    check_tests::push, eval_script, signature_check_count, Error, SchemeSizes, SignatureChecker,
+    SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, SIGHASH_ALL,
 };
 use crate::{interpreter, script};
 
@@ -101,22 +100,19 @@ fn input_script(arguments: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
 /// commitment, returning the result and the number of checks that ran.
 fn spend(input: &[u8]) -> (Result<bool, Error>, usize) {
     let scanned = SpendingInput::scan(input).expect("the input scans");
-    let budget = CheckBudget::new(scanned.input_bytes(), SIZES.signature_bytes);
     let signer = Signer {
         checks: Cell::new(0),
     };
-    let result = eval_script(
-        scanned.arguments(),
-        &script::Code(scanned.body().to_vec()),
-        SIZES,
-        &signer,
-        budget,
-    );
+    let result = eval_script(&scanned, SIZES, &signer);
     (result, signer.checks.get())
 }
 
 fn budget_of(input: &[u8]) -> usize {
-    CheckBudget::new(input.len(), SIZES.signature_bytes).max_checks()
+    SpendingInput::scan(input).unwrap().check_budget(SIZES)
+}
+
+fn sigop_count_of(input: &[u8]) -> u32 {
+    SpendingInput::scan(input).unwrap().sigop_count(SIZES)
 }
 
 fn failed_with(result: &Result<bool, Error>, expected: interpreter::Error) -> bool {
@@ -152,6 +148,7 @@ fn the_worked_example() {
     assert_eq!(input.len(), 7_859);
     assert_eq!(budget_of(&input), 1);
     assert_eq!(signature_check_count(&script::Code(body)), 1);
+    assert_eq!(sigop_count_of(&input), 1);
 
     assert_eq!(spend(&input), (Ok(true), 1));
 }
@@ -168,6 +165,8 @@ fn a_two_of_three() {
     let input = input_script(&[sig(0xc), vec![], sig(0xa)], &body);
     assert_eq!(input.len(), 15_763);
     assert_eq!(budget_of(&input), 2);
+    // Three checking opcodes, but the input pays for only two.
+    assert_eq!(sigop_count_of(&input), 2);
     assert_eq!(spend(&input), (Ok(true), 2));
 
     // One signature is not enough, and costs one check.
@@ -192,6 +191,7 @@ fn twenty_of_twenty_one_but_not_twenty_one_of_twenty_one() {
     let input = input_script(&signed_by(&|id| id != 21), &body);
     assert!(input.len() <= MAX_INPUT_SCRIPT_BYTES);
     assert_eq!(budget_of(&input), 20);
+    assert_eq!(sigop_count_of(&input), 20);
     assert_eq!(spend(&input), (Ok(true), 20));
 
     let body = threshold(&keys, 21);

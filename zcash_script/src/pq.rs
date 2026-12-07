@@ -39,11 +39,11 @@
 //!   gives every key its own slot, and each slot holds a signature or an empty item, so it
 //!   runs exactly k checks for k signatures.
 //! - A non-empty signature that fails makes the spend invalid; only an empty one is false.
-//! - Every check run with a non-empty signature costs [`CheckBudget`]'s per-check bytes, one
-//!   signature's worth, and a spend whose checks cost more than its input is invalid. An
-//!   honest check is paid for by its own signature; a copy is a check with no bytes behind
-//!   it. So a block can never demand more checks than its size divided by the signature
-//!   size, however its scripts are written.
+//! - Every check run with a non-empty signature costs [`SchemeSizes::signature_bytes`] of the
+//!   input, one signature's worth, and a spend whose checks cost more than its input is
+//!   invalid. An honest check is paid for by its own signature; a copy is a check with no
+//!   bytes behind it. So a block can never demand more checks than its size divided by the
+//!   signature size, however its scripts are written.
 //! - No input runs more than [`MAX_INPUT_CHECKS`] such checks, however large it is. Legacy
 //!   consensus caps a `CHECKMULTISIG` threshold at twenty keys; a PQ script has no such
 //!   opcode, so the cap is on the input. It also bounds how many checks one input runs in
@@ -64,7 +64,7 @@
 //!    refused (`reject_legacy_signature_checks`), and every other opcode keeps its legacy
 //!    meaning.
 //! 3. The shared evaluation loop runs those instructions. A PQ check goes to
-//!    `BudgetedChecker`, which charges it to the spend's [`CheckBudget`] and requires
+//!    `BudgetedChecker`, which charges it to the spend's `CheckBudget` and requires
 //!    `SIGHASH_ALL` and the scheme's [`SchemeSizes`] before the caller's
 //!    [`SignatureChecker`] does the cryptography. An executed `IF` or `NOTIF` must take an
 //!    empty item or `0x01` (`reject_non_minimal_if_argument`).
@@ -217,14 +217,14 @@ impl SignatureChecker for interpreter::NullSignatureChecker {
 /// prefix, so a spend can raise its budget only by carrying bytes, at the same rate a real
 /// signature would. That is what bounds a block's checks by its size, whatever its scripts do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckBudget {
+struct CheckBudget {
     max_checks: usize,
 }
 
 impl CheckBudget {
     /// The budget of an input script of `input_bytes`, where each check costs
     /// `signature_bytes`, capped at [`MAX_INPUT_CHECKS`].
-    pub const fn new(input_bytes: usize, signature_bytes: NonZeroUsize) -> Self {
+    const fn new(input_bytes: usize, signature_bytes: NonZeroUsize) -> Self {
         let by_size = input_bytes / signature_bytes.get();
         Self {
             max_checks: if by_size < MAX_INPUT_CHECKS {
@@ -236,7 +236,7 @@ impl CheckBudget {
     }
 
     /// The most checks with a non-empty signature a spend under this budget may run.
-    pub const fn max_checks(&self) -> usize {
+    const fn max_checks(&self) -> usize {
         self.max_checks
     }
 }
@@ -527,7 +527,7 @@ impl script::iter::Instruction for PqInstruction<'_> {
 /// and counting stops only where parsing does, at a push that runs past the end of the
 /// script. A script with any of these cannot be spent, so a valid block's count never depends
 /// on them.
-pub fn signature_check_count(program: &script::Code) -> u32 {
+fn signature_check_count(program: &script::Code) -> u32 {
     let mut count = 0;
     for instruction in program.parse() {
         match instruction {
@@ -642,7 +642,8 @@ fn parse_input_stack(mut bytes: &[u8]) -> Result<Stack<Vec<u8>>, Error> {
 ///
 /// A spend runs in three steps: [`SpendingInput::scan`], then the caller checks
 /// [`SpendingInput::body`] against the output's commitment, then [`eval_script`] runs the
-/// body on [`SpendingInput::arguments`].
+/// body on [`SpendingInput::arguments`]. [`SpendingInput::sigop_count`] gives what the input
+/// adds to its block's signature operation count.
 pub struct SpendingInput<'a> {
     arguments: &'a [u8],
     body: PushedValue<'a>,
@@ -688,9 +689,29 @@ impl<'a> SpendingInput<'a> {
     }
 
     /// The input script's length, arguments and body included, without its length prefix:
-    /// what a [`CheckBudget`] for this spend is made from.
+    /// what the check budget is made from.
     pub fn input_bytes(&self) -> usize {
         self.len
+    }
+
+    /// The input's check budget under a scheme of `sizes`: the most checks with a non-empty
+    /// signature the spend may run. For an input script of `L` bytes, that is
+    /// `min(floor(L / sizes.signature_bytes), MAX_INPUT_CHECKS)`.
+    pub fn check_budget(&self, sizes: SchemeSizes) -> usize {
+        self.budget(sizes).max_checks()
+    }
+
+    fn budget(&self, sizes: SchemeSizes) -> CheckBudget {
+        CheckBudget::new(self.len, sizes.signature_bytes)
+    }
+
+    /// What the input adds to its block's signature operation count under a scheme of `sizes`:
+    /// the number of PQ checking opcodes in the body, executed or not, but no more than
+    /// [`SpendingInput::check_budget`]. The legacy count must not be used for a PQ input; it
+    /// reads these opcodes as unknown ones worth nothing.
+    pub fn sigop_count(&self, sizes: SchemeSizes) -> u32 {
+        let opcodes = signature_check_count(&script::Code(self.body().to_vec()));
+        opcodes.min(u32::try_from(self.check_budget(sizes)).unwrap_or(u32::MAX))
     }
 
     /// Returns the final pushed item, the body: the script the output commits to.
@@ -705,20 +726,36 @@ impl<'a> SpendingInput<'a> {
     }
 }
 
-/// Parses bounded serialized arguments, then executes the authenticated program.
+/// Runs the body `spend` reveals on its arguments, with the check budget its whole input
+/// script buys under a scheme of `sizes`.
+///
+/// This runs whatever body the input reveals, so call it only once [`SpendingInput::body`]
+/// has been checked against the output's commitment.
 ///
 /// The caller selects the verifier and the sizes of its scheme; no script bytes can select or
-/// downgrade either.
-/// A false final stack item returns `Ok(false)`; parsing/encoding errors, failed VERIFY
-/// operations, a failed non-empty signature and a check over `budget` abort. Unlike the
-/// legacy evaluator, a final stack holding anything other than exactly one item aborts, so
-/// leftover or prepended arguments are rejected rather than ignored. Non-minimal pushes in
-/// the input abort before execution. Absolute locktimes use the caller's checker. No
+/// downgrade either. A false final stack item returns `Ok(false)`; parsing/encoding errors,
+/// failed VERIFY operations, a failed non-empty signature and a check over the budget abort.
+/// Unlike the legacy evaluator, a final stack holding anything other than exactly one item
+/// aborts, so leftover or prepended arguments are rejected rather than ignored. Non-minimal
+/// pushes in the input abort before execution. Absolute locktimes use the caller's checker. No
 /// relay-policy flags are added.
-///
-/// `budget` should come from the whole input script, which `input` here (the arguments
-/// alone) is not; see [`SpendingInput::input_bytes`].
 pub fn eval_script(
+    spend: &SpendingInput<'_>,
+    sizes: SchemeSizes,
+    checker: &dyn SignatureChecker,
+) -> Result<bool, Error> {
+    eval_body(
+        spend.arguments(),
+        &script::Code(spend.body().to_vec()),
+        sizes,
+        checker,
+        spend.budget(sizes),
+    )
+}
+
+/// [`eval_script`], with the arguments, the body, and the budget supplied separately, so the
+/// tests can reach each rule on its own.
+fn eval_body(
     input: &[u8],
     program: &script::Code,
     sizes: SchemeSizes,
@@ -837,7 +874,7 @@ mod tests {
     fn serialized_push_bounds_and_truncation() {
         let drop_then_true = script::Code(vec![0x75, 0x51]);
         let check = |input: &[u8]| {
-            eval_script(
+            eval_body(
                 input,
                 &drop_then_true,
                 SIZES,
@@ -861,7 +898,7 @@ mod tests {
     fn longer_than_necessary_push_encodings_are_rejected() {
         let drop_then_true = script::Code(vec![0x75, 0x51]);
         let check = |input: &[u8]| {
-            eval_script(
+            eval_body(
                 input,
                 &drop_then_true,
                 SIZES,
@@ -906,7 +943,7 @@ mod tests {
     fn extra_and_leftover_stack_items_are_rejected() {
         let true_script = script::Code(vec![0x51]);
         let check = |input: &[u8], program: &script::Code| {
-            eval_script(input, program, SIZES, &NullSignatureChecker(), NO_CHECKS)
+            eval_body(input, program, SIZES, &NullSignatureChecker(), NO_CHECKS)
         };
         let clean_stack = Err(Error::Script(script::Error::CleanStack));
         assert_eq!(check(&[], &true_script), Ok(true));
@@ -955,7 +992,7 @@ mod tests {
                     None => legacy,
                 };
                 assert_eq!(
-                    eval_script(
+                    eval_body(
                         &input,
                         &script::Code(program.clone()),
                         SIZES,
@@ -989,7 +1026,7 @@ mod tests {
         for count in [201, 202] {
             let checker = CountingChecker(core::cell::Cell::new(0));
             let code = script::Code([0, 0, OP_CHECKPQSIG].repeat(count));
-            let result = eval_script(&[], &code, SIZES, &checker, NO_CHECKS);
+            let result = eval_body(&[], &code, SIZES, &checker, NO_CHECKS);
             if count == 201 {
                 // Each check leaves its own result behind, which the clean-stack rule
                 // rejects only after all 201 operations ran.
@@ -1040,7 +1077,7 @@ mod tests {
         let scanned = SpendingInput::scan(&input).unwrap();
         assert_eq!(scanned.body(), &program[..]);
         let check = |input: &[u8]| {
-            eval_script(
+            eval_body(
                 input,
                 &script::Code(program.clone()),
                 SIZES,
@@ -1069,7 +1106,7 @@ mod tests {
         program.extend(vec![0x6d; (items - 1) / 2]);
         program.extend(vec![0x75; (items - 1) % 2]);
         assert_eq!(
-            eval_script(
+            eval_body(
                 &input,
                 &script::Code(program),
                 SIZES,
@@ -1082,7 +1119,7 @@ mod tests {
         program.push(0x6b); // TOALTSTACK must not free the payload budget.
         program.extend_from_slice(&[0x6f, 0x6a]); // 3DUP crosses the bound before RETURN.
         assert!(matches!(
-            eval_script(
+            eval_body(
                 &input,
                 &script::Code(program),
                 SIZES,
@@ -1094,7 +1131,7 @@ mod tests {
                 interpreter::Error::StackBytes
             )))
         ));
-        assert!(eval_script(
+        assert!(eval_body(
             &vec![0; 1001],
             &script::Code(vec![0x51]),
             SIZES,
@@ -1106,7 +1143,7 @@ mod tests {
 
     #[test]
     fn a_third_party_cannot_respell_an_if_argument_or_a_number() {
-        let error = |input: &[u8], program: &[u8]| match eval_script(
+        let error = |input: &[u8], program: &[u8]| match eval_body(
             input,
             &script::Code(program.to_vec()),
             SIZES,
@@ -1121,7 +1158,7 @@ mod tests {
         for opcode in [0x63, 0x64] {
             let program = [opcode, 0x51, 0x67, 0x51, 0x68];
             for canonical in [&[0x00][..], &[0x51]] {
-                let run = eval_script(
+                let run = eval_body(
                     canonical,
                     &script::Code(program.to_vec()),
                     SIZES,
@@ -1147,7 +1184,7 @@ mod tests {
         }
         // An IF that does not execute reads nothing, so its would-be argument is not judged.
         assert_eq!(
-            eval_script(
+            eval_body(
                 &[],
                 &script::Code(vec![0x00, 0x63, 0x52, 0x63, 0x68, 0x68, 0x51]),
                 SIZES,
@@ -1159,7 +1196,7 @@ mod tests {
         // A number from the input has one spelling: 1 is OP_1, not 0x01 0x00.
         let one_equals = [0x51, 0x9c];
         assert_eq!(
-            eval_script(
+            eval_body(
                 &[0x51],
                 &script::Code(one_equals.to_vec()),
                 SIZES,
