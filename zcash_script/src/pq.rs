@@ -728,6 +728,9 @@ pub fn eval_script(
 mod check_tests;
 
 #[cfg(test)]
+mod zip_vectors;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::interpreter::NullSignatureChecker;
