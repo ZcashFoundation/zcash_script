@@ -10,8 +10,8 @@ use alloc::{vec, vec::Vec};
 use core::{cell::Cell, num::NonZeroUsize};
 
 use super::{
-    CheckBudget, Error, MAX_INPUT_CHECKS, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
-    SIGHASH_ALL, SignatureChecker, eval_script, signature_check_count,
+    eval_script, signature_check_count, CheckBudget, Error, SignatureChecker, MAX_INPUT_CHECKS,
+    OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
 };
 use crate::{
     interpreter::{self, Flags},

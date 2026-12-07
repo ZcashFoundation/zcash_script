@@ -74,11 +74,10 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use crate::{
-    Opcode,
     interpreter::{self, Flags, Stack},
     num,
     opcode::{self, Bad, Control, Operation, PossiblyBad},
-    script, signature,
+    script, signature, Opcode,
 };
 
 /// `OP_CHECKPQSIG` `(sig pubkey -- bool)`: checks a PQ signature, pushing whether it signed.
@@ -1027,15 +1026,13 @@ mod tests {
                 interpreter::Error::StackBytes
             )))
         ));
-        assert!(
-            eval_script(
-                &vec![0; 1001],
-                &script::Code(vec![0x51]),
-                &NullSignatureChecker(),
-                NO_CHECKS,
-            )
-            .is_err()
-        );
+        assert!(eval_script(
+            &vec![0; 1001],
+            &script::Code(vec![0x51]),
+            &NullSignatureChecker(),
+            NO_CHECKS,
+        )
+        .is_err());
     }
 
     #[test]
