@@ -16,8 +16,9 @@ use core::{cell::Cell, num::NonZeroUsize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    check_tests::push, eval_script, signature_check_count, CheckBudget, Error, SignatureChecker,
-    SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, SIGHASH_ALL,
+    check_tests::push, eval_script, signature_check_count, CheckBudget, Error, SchemeSizes,
+    SignatureChecker, SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
+    SIGHASH_ALL,
 };
 use crate::{interpreter, script};
 
@@ -25,6 +26,11 @@ use crate::{interpreter, script};
 const PUBLIC_KEY_BYTES: usize = 40;
 /// `SignatureBytes`, the size of a Bonsai signature, without its hash type.
 const SIGNATURE_BYTES: usize = 7_812;
+/// Bonsai's sizes.
+const SIZES: SchemeSizes = SchemeSizes {
+    public_key_bytes: PUBLIC_KEY_BYTES,
+    signature_bytes: NonZeroUsize::MIN.saturating_add(SIGNATURE_BYTES - 1),
+};
 const OP_NUMEQUAL: u8 = 0x9c;
 
 /// Accepts a signature when every byte but its hash type equals the key's first byte, and
@@ -40,17 +46,15 @@ impl SignatureChecker for Signer {
         public_key: &[u8],
         _: &script::Code,
     ) -> Result<bool, interpreter::Error> {
-        if public_key.len() != PUBLIC_KEY_BYTES {
-            Err(interpreter::Error::PubKeyType)
-        } else if signature.is_empty() {
-            Ok(false)
-        } else {
-            self.checks.set(self.checks.get() + 1);
-            Ok(signature.len() == SIGNATURE_BYTES + 1
-                && signature[..SIGNATURE_BYTES]
-                    .iter()
-                    .all(|byte| *byte == public_key[0]))
-        }
+        // The evaluator decides declines and wrong sizes itself, before any check reaches here.
+        assert_eq!(
+            (signature.len(), public_key.len()),
+            (SIGNATURE_BYTES + 1, PUBLIC_KEY_BYTES)
+        );
+        self.checks.set(self.checks.get() + 1);
+        Ok(signature[..SIGNATURE_BYTES]
+            .iter()
+            .all(|byte| *byte == public_key[0]))
     }
 
     fn check_lock_time(&self, _: i64) -> bool {
@@ -97,16 +101,14 @@ fn input_script(arguments: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
 /// commitment, returning the result and the number of checks that ran.
 fn spend(input: &[u8]) -> (Result<bool, Error>, usize) {
     let scanned = SpendingInput::scan(input).expect("the input scans");
-    let budget = CheckBudget::new(
-        scanned.input_bytes(),
-        NonZeroUsize::new(SIGNATURE_BYTES).unwrap(),
-    );
+    let budget = CheckBudget::new(scanned.input_bytes(), SIZES.signature_bytes);
     let signer = Signer {
         checks: Cell::new(0),
     };
     let result = eval_script(
         scanned.arguments(),
         &script::Code(scanned.body().to_vec()),
+        SIZES,
         &signer,
         budget,
     );
@@ -114,7 +116,7 @@ fn spend(input: &[u8]) -> (Result<bool, Error>, usize) {
 }
 
 fn budget_of(input: &[u8]) -> usize {
-    CheckBudget::new(input.len(), NonZeroUsize::new(SIGNATURE_BYTES).unwrap()).max_checks()
+    CheckBudget::new(input.len(), SIZES.signature_bytes).max_checks()
 }
 
 fn failed_with(result: &Result<bool, Error>, expected: interpreter::Error) -> bool {
