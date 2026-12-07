@@ -488,7 +488,12 @@ impl script::iter::Instruction for PqInstruction<'_> {
 /// Scripts have no loops, and a PQ script has no other checking opcode, so each of these
 /// runs at most once and this is an upper bound, not an estimate. The legacy counter reads
 /// these bytes as unknown opcodes and counts nothing for them, so it must not be used for a
-/// PQ script. Counting stops where parsing does; such a script cannot be spent.
+/// PQ script.
+///
+/// As in the legacy counter, a disabled opcode or a push over the 520-byte limit is read past,
+/// and counting stops only where parsing does, at a push that runs past the end of the
+/// script. A script with any of these cannot be spent, so a valid block's count never depends
+/// on them.
 pub fn signature_check_count(program: &script::Code) -> u32 {
     let mut count = 0;
     for instruction in program.parse() {
@@ -498,8 +503,8 @@ pub fn signature_check_count(program: &script::Code) -> u32 {
             {
                 count += 1
             }
-            Ok(_) | Err(opcode::Error::Disabled(_)) => {}
-            Err(opcode::Error::Read { .. } | opcode::Error::PushSize(_)) => break,
+            Ok(_) | Err(opcode::Error::Disabled(_) | opcode::Error::PushSize(_)) => {}
+            Err(opcode::Error::Read { .. }) => break,
         }
     }
     count

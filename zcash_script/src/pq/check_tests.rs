@@ -542,9 +542,13 @@ fn the_check_count_covers_every_branch_and_stops_where_parsing_does() {
     // A disabled opcode adds nothing and counting continues past it.
     body.extend([0x7e, CHECKSIG]);
     assert_eq!(signature_check_count(&script::Code(body.clone())), 4);
+    // So does a push over 520 bytes, which the shared parser reads past but never executes.
+    body.extend(push(&[1; 521]));
+    body.push(CHECKSIG);
+    assert_eq!(signature_check_count(&script::Code(body.clone())), 5);
     // A truncated push ends it.
     body.extend([0x4c, 0x05, CHECKSIG]);
-    assert_eq!(signature_check_count(&script::Code(body)), 4);
+    assert_eq!(signature_check_count(&script::Code(body)), 5);
 }
 
 /// Each checking opcode with `signature` for key 1, and the count operand where it takes one.
