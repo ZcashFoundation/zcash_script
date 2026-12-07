@@ -12,6 +12,10 @@ pub enum Error {
     #[error("caught exception during verification")]
     CaughtException,
 
+    /// The C++ implementation doesn’t support these flags.
+    #[error("flags not supported by the C++ implementation: {0:?}")]
+    UnsupportedFlags(interpreter::Flags),
+
     /// Some other failure value recovered from C++.
     ///
     /// __NB__: Linux uses `u32` for the underlying C++ enum while Windows uses `i32`, so `i64` can

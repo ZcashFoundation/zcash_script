@@ -241,6 +241,8 @@ pub mod testing {
     /// Ensures that flags represent a supported state. This avoids crashes in the C++ code, which
     /// break various tests.
     pub fn repair_flags(flags: interpreter::Flags) -> interpreter::Flags {
+        // The C++ implementation doesn’t have this rule.
+        let flags = flags - interpreter::Flags::SigHashAllOnly;
         // TODO: The C++ implementation fails an assert (interpreter.cpp:1097) if `CleanStack` is
         //       set without `P2SH`.
         if flags.contains(interpreter::Flags::CleanStack) {

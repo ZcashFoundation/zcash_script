@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- `Error::UnsupportedFlags`, which `CxxInterpreter` returns for `interpreter::Flags::SigHashAllOnly`.
+  The C++ code would ignore that flag.
+
 ## [0.2.0] - 2026-09-30
 
 ### Changed
