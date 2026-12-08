@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Error::UnsupportedFlags`, which `CxxInterpreter` returns for `interpreter::Flags::SigHashAllOnly`.
   The C++ code would ignore that flag.
 
+### Changed
+
+- `ComparisonInterpreter::verify_callback` no longer returns `Error::UnsupportedFlags` from the first
+  implementation. It compares the two without those flags and returns the second implementation’s
+  result with them, so `cxx_rust_comparison_interpreter` can verify v7 transparent inputs.
+
 ## [0.2.0] - 2026-09-30
 
 ### Changed

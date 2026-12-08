@@ -319,7 +319,9 @@ pub struct ComparisonInterpreter<T, U> {
 
 /// An interpreter that compares the results of the C++ and Rust implementations. In the case where
 /// they differ, a warning will be logged, and the C++ interpreter will be treated as the correct
-/// result.
+/// result. For flags the C++ implementation doesn’t support, such as
+/// [`interpreter::Flags::SigHashAllOnly`], the two are compared without those flags, and the Rust
+/// result with them is returned.
 #[cfg(all(feature = "signature-validation", feature = "std"))]
 pub fn cxx_rust_comparison_interpreter(
     sighash: SighashCalculator,
@@ -344,7 +346,8 @@ pub fn cxx_rust_comparison_interpreter(
 }
 
 /// This implementation is functionally equivalent to the `T` impl, but it also runs a second (`U`)
-/// impl and logs a warning if they disagree.
+/// impl and logs a warning if they disagree. When `T` returns [`Error::UnsupportedFlags`], the two
+/// are compared without those flags, and the `U` result with them is returned instead.
 #[cfg(feature = "std")]
 impl<T: ZcashScript, U: ZcashScript> ZcashScript for ComparisonInterpreter<T, U> {
     fn legacy_sigop_count_script(&self, script: &script::Code) -> Result<u32, script::Error> {
@@ -363,18 +366,37 @@ impl<T: ZcashScript, U: ZcashScript> ZcashScript for ComparisonInterpreter<T, U>
         script: &script::Raw,
         flags: interpreter::Flags,
     ) -> Result<bool, AnnError> {
-        let (cxx, rust) = check_verify_callback(&self.first, &self.second, script, flags);
-        if rust.clone().map_err(normalize_err) != cxx.clone().map_err(normalize_err) {
-            // probably want to distinguish between
-            // - one succeeding when the other fails (bad), and
-            // - differing error codes (maybe not bad).
-            warn!(
-                "The Rust Zcash Script interpreter had a different result ({:?}) from the C++ one ({:?}).",
-                rust,
-                cxx)
-        };
-        cxx
+        let (first, second) = check_verify_callback(&self.first, &self.second, script, flags);
+        match first {
+            // The first implementation can’t enforce some of these flags, so its result would
+            // reject every script. Compare the two on the flags it does support, and return the
+            // second’s result for the full set.
+            Err((_, Error::UnsupportedFlags(unsupported))) => {
+                let (first, second_supported) =
+                    check_verify_callback(&self.first, &self.second, script, flags - unsupported);
+                warn_on_different_results(&first, &second_supported);
+                second
+            }
+            _ => {
+                warn_on_different_results(&first, &second);
+                first
+            }
+        }
     }
+}
+
+/// Logs a warning if the C++ (`cxx`) and Rust (`rust`) results differ.
+#[cfg(feature = "std")]
+fn warn_on_different_results(cxx: &Result<bool, AnnError>, rust: &Result<bool, AnnError>) {
+    if rust.clone().map_err(normalize_err) != cxx.clone().map_err(normalize_err) {
+        // probably want to distinguish between
+        // - one succeeding when the other fails (bad), and
+        // - differing error codes (maybe not bad).
+        warn!(
+            "The Rust Zcash Script interpreter had a different result ({:?}) from the C++ one ({:?}).",
+            rust,
+            cxx)
+    };
 }
 
 /// Utilities useful for tests in other modules and crates.
@@ -399,8 +421,9 @@ mod tests {
     };
 
     use super::{
+        cxx_rust_comparison_interpreter,
         testing::{check_verify_callback, normalize_err},
-        CxxInterpreter, Error, RustInterpreter, ZcashScript,
+        AnnError, ComparisonInterpreter, CxxInterpreter, Error, RustInterpreter, ZcashScript,
     };
 
     #[test]
@@ -430,6 +453,70 @@ mod tests {
             }
             .verify_callback(&SCRIPT, interpreter::Flags::P2SH | flag),
             Err((None, Error::UnsupportedFlags(flag)))
+        );
+    }
+
+    /// An implementation whose `verify_callback` is `result`.
+    struct Fixed<F>(F);
+
+    impl<F: Fn(interpreter::Flags) -> Result<bool, AnnError>> ZcashScript for Fixed<F> {
+        fn verify_callback(
+            &self,
+            _: &script::Raw,
+            flags: interpreter::Flags,
+        ) -> Result<bool, AnnError> {
+            (self.0)(flags)
+        }
+
+        fn legacy_sigop_count_script(&self, _: &script::Code) -> Result<u32, script::Error> {
+            Ok(0)
+        }
+    }
+
+    /// Where the first implementation can’t enforce a flag, the comparison returns the second’s
+    /// result with it; otherwise it returns the first’s, even when the two disagree.
+    #[test]
+    fn comparison_returns_the_second_result_for_flags_the_first_does_not_support() {
+        let flag = interpreter::Flags::SigHashAllOnly;
+        let not_all = || {
+            Err((
+                None,
+                Error::Script(script::Error::Interpreter(
+                    None,
+                    interpreter::Error::SigHashNotAll,
+                )),
+            ))
+        };
+        let comparison = ComparisonInterpreter {
+            first: Fixed(|flags: interpreter::Flags| {
+                if flags.contains(flag) {
+                    Err((None, Error::UnsupportedFlags(flag)))
+                } else {
+                    Ok(true)
+                }
+            }),
+            second: Fixed(|flags: interpreter::Flags| {
+                if flags.contains(flag) {
+                    not_all()
+                } else {
+                    Ok(false)
+                }
+            }),
+        };
+        let flags = interpreter::Flags::P2SH;
+        assert_eq!(comparison.verify_callback(&SCRIPT, flags | flag), not_all());
+        assert_eq!(comparison.verify_callback(&SCRIPT, flags), Ok(true));
+    }
+
+    #[test]
+    fn the_cxx_rust_comparison_verifies_under_sighash_all_only() {
+        let flags = interpreter::Flags::P2SH
+            | interpreter::Flags::CHECKLOCKTIMEVERIFY
+            | interpreter::Flags::SigHashAllOnly;
+        assert_eq!(
+            cxx_rust_comparison_interpreter(&sighash, 2410374, true)
+                .verify_callback(&SCRIPT, flags),
+            Ok(true)
         );
     }
 
