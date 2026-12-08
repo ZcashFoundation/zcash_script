@@ -11,11 +11,9 @@
 resolver = "2"
 members = [
     "fuzz",
-    "libzcash_script",
     "zcash_script",
 ]
 default-members = [
-    "libzcash_script",
     "zcash_script",
 ]
 
@@ -33,14 +31,7 @@ repository = "https://github.com/ZcashFoundation/zcash_script"
 
 [workspace.dependencies]
 # Intra-workspace dependencies
-libzcash_script = { version = "0.2", path = "libzcash_script" }
 zcash_script = { version = "0.6", path = "zcash_script" }
-
-# C++ build dependencies
-# See Note [explicit >= version requirements]
-bindgen = { version = ">= 0.71", default-features = false, features = ["runtime"] }
-# See Note [explicit >= version requirements]
-cc = { version = ">= 1.2.11", features = ["parallel"] }
 
 # Digests
 ripemd = { version = "0.1", default-features = false }
@@ -54,9 +45,6 @@ hex = { version = ">= 0.4.3", default-features = false }
 
 # Errors
 thiserror = { version = "2", default-features = false }
-
-# Logging
-tracing = { version = "0.1", default-features = false }
 
 # Transparent protocol
 # This needs to match the version used by ECC crates (which are being used in
@@ -72,4 +60,3 @@ bounded-vec = "0.9"
 
 # Tests
 libfuzzer-sys = "0.4"
-proptest = "1.6"
