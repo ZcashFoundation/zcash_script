@@ -239,6 +239,12 @@ impl ZcashScript for CxxInterpreter<'_> {
         script: &script::Raw,
         flags: interpreter::Flags,
     ) -> Result<bool, AnnError> {
+        // C++ ignores flags that it doesn’t know, which would skip a consensus rule.
+        let unsupported = flags & interpreter::Flags::SigHashAllOnly;
+        if !unsupported.is_empty() {
+            return Err((None, Error::UnsupportedFlags(unsupported)));
+        }
+
         let mut err = 0;
 
         // SAFETY: The `script` fields are created from a valid Rust `slice`.
@@ -411,6 +417,20 @@ mod tests {
         .verify_callback(&SCRIPT, flags);
 
         assert_eq!(ret, Ok(true));
+    }
+
+    #[test]
+    fn cxx_rejects_unsupported_flags() {
+        let flag = interpreter::Flags::SigHashAllOnly;
+        assert_eq!(
+            CxxInterpreter {
+                sighash: &sighash,
+                lock_time: 2410374,
+                is_final: true,
+            }
+            .verify_callback(&SCRIPT, interpreter::Flags::P2SH | flag),
+            Err((None, Error::UnsupportedFlags(flag)))
+        );
     }
 
     #[test]

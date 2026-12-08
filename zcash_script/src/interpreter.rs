@@ -13,6 +13,7 @@ use crate::{num, script, signature};
 /// Any error that can happen during interpretation of a single opcode.
 #[allow(missing_docs)]
 #[derive(Clone, PartialEq, Eq, Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("OP_RETURN encountered")]
     OpReturn,
@@ -73,6 +74,10 @@ pub enum Error {
 
     #[error("public key type error")]
     PubKeyType,
+
+    /// A nonempty signature without the `SIGHASH_ALL` hash type, under [`Flags::SigHashAllOnly`].
+    #[error("signature hash type is not SIGHASH_ALL")]
+    SigHashNotAll,
 
     // softfork safeness
     #[error("discouraged upgradable NOP encountered")]
@@ -178,6 +183,13 @@ bitflags::bitflags! {
         ///
         /// See [BIP65](https://github.com/bitcoin/bips/blob/master/bip-0065.mediawiki) for details.
         const CHECKLOCKTIMEVERIFY = 1 << 9;
+
+        /// Passing a nonempty signature whose hash type is not `SIGHASH_ALL` to a checksig operation causes script
+        /// failure, even if the operation never checks that signature. This is a consensus rule for transparent inputs
+        /// of v7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)).
+        ///
+        /// The C++ implementation doesn’t support this flag.
+        const SigHashAllOnly = 1 << 10;
     }
 }
 
@@ -497,6 +509,166 @@ impl SignatureChecker for CallbackTransactionSignatureChecker<'_> {
             // required to prove correct CHECKLOCKTIMEVERIFY execution.
         } else {
             !self.is_final
+        }
+    }
+}
+
+#[cfg(all(test, feature = "signature-validation"))]
+mod tests {
+    use alloc::{vec, vec::Vec};
+
+    use hex::FromHex;
+    use ripemd::Ripemd160;
+    use sha2::{Digest, Sha256};
+
+    use super::{Error, Flags, NullSignatureChecker};
+    use crate::script;
+
+    const OP_0: u8 = 0x00;
+    const OP_1: u8 = 0x51;
+    const OP_2: u8 = 0x52;
+    const OP_IF: u8 = 0x63;
+    const OP_ENDIF: u8 = 0x68;
+    const OP_EQUAL: u8 = 0x87;
+    const OP_NOT: u8 = 0x91;
+    const OP_HASH160: u8 = 0xa9;
+    const OP_CHECKSIG: u8 = 0xac;
+    const OP_CHECKSIGVERIFY: u8 = 0xad;
+    const OP_CHECKMULTISIG: u8 = 0xae;
+    const OP_CHECKMULTISIGVERIFY: u8 = 0xaf;
+
+    /// What an evaluation did, without the details of other errors.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Success,
+        NotAll,
+        VerifyFailed,
+    }
+    use Outcome::*;
+
+    /// Pushes a strict-DER signature that ends in `hash_type`. `NullSignatureChecker` fails it.
+    fn sig(hash_type: u8) -> Vec<u8> {
+        let mut sig = <Vec<u8>>::from_hex(
+            "3044022013e15d865010c257eef133064ef69a780b4bc7ebe6eda367504e806614f940c3022062fdbc8c2d049f91db2042d6c9771de6f1ef0b3b1fea76c1ab5542e44ed29ed8",
+        )
+        .unwrap();
+        sig.push(hash_type);
+        push(&sig)
+    }
+
+    fn push(data: &[u8]) -> Vec<u8> {
+        assert!(data.len() <= 75);
+        [&[data.len() as u8], data].concat()
+    }
+
+    fn eval(flags: Flags, script_sig: &[&[u8]], script_pub_key: &[u8]) -> Outcome {
+        match script::Raw::from_raw_parts(script_sig.concat(), script_pub_key.to_vec())
+            .eval(flags, &NullSignatureChecker())
+        {
+            Ok(true) => Success,
+            Err((_, script::Error::Interpreter(_, Error::SigHashNotAll))) => NotAll,
+            Err((_, script::Error::Interpreter(_, Error::Verify))) => VerifyFailed,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sighash_all_only_checksig() {
+        let negated = [1, 0x02, OP_CHECKSIG, OP_NOT];
+        let verify = [1, 0x02, OP_CHECKSIGVERIFY, OP_1];
+        for hash_type in 0..=u8::MAX {
+            let is_all = hash_type == 0x01;
+            let sig = sig(hash_type);
+
+            assert_eq!(eval(Flags::empty(), &[&sig], &negated), Success);
+            assert_eq!(
+                eval(Flags::SigHashAllOnly, &[&sig], &negated),
+                if is_all { Success } else { NotAll }
+            );
+            assert_eq!(eval(Flags::empty(), &[&sig], &verify), VerifyFailed);
+            assert_eq!(
+                eval(Flags::SigHashAllOnly, &[&sig], &verify),
+                if is_all { VerifyFailed } else { NotAll }
+            );
+        }
+        // An empty signature has no hash type.
+        assert_eq!(eval(Flags::SigHashAllOnly, &[&[OP_0]], &negated), Success);
+    }
+
+    /// The first failed check ends a 2-of-2 `CHECKMULTISIG`, so it never checks the other signature.
+    #[test]
+    fn sighash_all_only_covers_signatures_that_multisig_never_checks() {
+        let keys = [OP_2, 1, 0x02, 1, 0x03, OP_2];
+        let negated = [&keys[..], &[OP_CHECKMULTISIG, OP_NOT]].concat();
+        let verify = [&keys[..], &[OP_CHECKMULTISIGVERIFY, OP_1]].concat();
+        let (all, none, empty) = (sig(0x01), sig(0x02), vec![OP_0]);
+
+        for (first, second, is_all) in [
+            (&all, &all, true),
+            (&none, &all, false),
+            (&all, &none, false),
+            (&none, &empty, false),
+            (&empty, &none, false),
+            (&empty, &empty, true),
+        ] {
+            let script_sig: [&[u8]; 3] = [&[OP_0], first, second];
+            assert_eq!(eval(Flags::empty(), &script_sig, &negated), Success);
+            assert_eq!(
+                eval(Flags::SigHashAllOnly, &script_sig, &negated),
+                if is_all { Success } else { NotAll }
+            );
+            assert_eq!(
+                eval(Flags::SigHashAllOnly, &script_sig, &verify),
+                if is_all { VerifyFailed } else { NotAll }
+            );
+        }
+    }
+
+    /// The extra element that `CHECKMULTISIG` pops, and the elements below it, are not signatures.
+    #[test]
+    fn sighash_all_only_ignores_other_stack_elements() {
+        let script_pub_key = [OP_1, 1, 0x02, OP_1, OP_CHECKMULTISIG, OP_NOT];
+        let none = sig(0x02);
+        assert_eq!(
+            eval(
+                Flags::SigHashAllOnly,
+                &[&none, &none, &sig(0x01)],
+                &script_pub_key
+            ),
+            Success
+        );
+    }
+
+    #[test]
+    fn sighash_all_only_ignores_operations_that_do_not_run() {
+        let branch = |condition| [condition, OP_IF, 1, 0x02, OP_CHECKSIG, OP_NOT, OP_ENDIF];
+        let none = sig(0x02);
+        assert_eq!(
+            eval(Flags::SigHashAllOnly, &[&none], &branch(OP_0)),
+            Success
+        );
+        assert_eq!(eval(Flags::SigHashAllOnly, &[&none], &branch(OP_1)), NotAll);
+    }
+
+    #[test]
+    fn sighash_all_only_covers_redeem_scripts() {
+        let redeem_script = [1, 0x02, OP_CHECKSIG, OP_NOT];
+        let script_pub_key = [
+            &[OP_HASH160][..],
+            &push(&Ripemd160::digest(Sha256::digest(redeem_script))),
+            &[OP_EQUAL],
+        ]
+        .concat();
+        let flags = Flags::P2SH | Flags::SigHashAllOnly;
+        for (hash_type, expected) in [(0x01, Success), (0x02, NotAll)] {
+            assert_eq!(
+                eval(
+                    flags,
+                    &[&sig(hash_type), &push(&redeem_script)],
+                    &script_pub_key
+                ),
+                expected
+            );
         }
     }
 }

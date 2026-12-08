@@ -12,9 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `pattern::Error::{InvalidPubKey, InvalidThreshold, RedeemScriptTooLarge}`
 - `descriptor::Error::RedeemScriptTooLarge`
+- `interpreter::Flags::SigHashAllOnly`, which fails a script that passes a nonempty signature without
+  the `SIGHASH_ALL` hash type to a checksig operation, as ZIP 248 requires for v7 transactions.
+- `interpreter::Error::SigHashNotAll`
 
 ### Changed
 
+- `interpreter::Error` is now `#[non_exhaustive]`, so new variants are no longer breaking changes.
 - `pattern::pay_to_script_hash` and `descriptor::sh` now return a `Result`, failing for redeem scripts
   longer than 520 bytes, which a P2SH spend cannot push.
 - `pattern::push_pubkey`, and the builders that use it, reject public keys that are not 33 bytes
