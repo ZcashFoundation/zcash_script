@@ -912,3 +912,64 @@ fn the_scheme_sizes_hold_whatever_the_checker_accepts() {
         );
     }
 }
+
+/// `CHECKLOCKTIMEVERIFY` is always enforced, and asks the caller's checker about the lock time
+/// that the script states.
+#[test]
+fn check_lock_time_verify_uses_the_callers_checker() {
+    struct LockTime {
+        satisfied: bool,
+        asked: Cell<Option<i64>>,
+    }
+
+    impl SignatureChecker for LockTime {
+        fn check_signature(
+            &self,
+            _: &[u8],
+            _: &[u8],
+            _: &script::Code,
+        ) -> Result<bool, interpreter::Error> {
+            unreachable!("the body has no signature check")
+        }
+
+        fn check_lock_time(&self, lock_time: i64) -> bool {
+            self.asked.set(Some(lock_time));
+            self.satisfied
+        }
+    }
+
+    const CHECKLOCKTIMEVERIFY: u8 = 0xb1;
+    // <lock time> CHECKLOCKTIMEVERIFY DROP 1
+    let run = |lock_time: &[u8], satisfied| {
+        let body = [push(lock_time), vec![CHECKLOCKTIMEVERIFY, DROP, 0x51]].concat();
+        let input = push(&body);
+        let checker = LockTime {
+            satisfied,
+            asked: Cell::new(None),
+        };
+        let spend = SpendingInput::scan(&input).expect("the input is one push");
+        let result = eval_script(&spend, SIZES, &checker);
+        (result, checker.asked.get())
+    };
+
+    // 500,000,000 is the first lock time that is a time, and 0xffffffff needs five bytes.
+    for (encoded, lock_time) in [
+        (&[0x00, 0x65, 0xcd, 0x1d][..], 500_000_000),
+        (&[0xff, 0xff, 0xff, 0xff, 0x00], 0xffff_ffff),
+    ] {
+        assert_eq!(run(encoded, true), (Ok(true), Some(lock_time)));
+        let (result, asked) = run(encoded, false);
+        assert!(failed_with(
+            &result,
+            interpreter::Error::UnsatisfiedLockTime
+        ));
+        assert_eq!(asked, Some(lock_time));
+    }
+
+    // A negative or non-minimal lock time fails before the checker is asked.
+    for encoded in [&[0x82][..], &[0x64, 0x00]] {
+        let (result, asked) = run(encoded, true);
+        assert!(result.is_err());
+        assert_eq!(asked, None);
+    }
+}
