@@ -756,3 +756,118 @@ fn the_scheme_sizes_hold_whatever_the_checker_accepts() {
         );
     }
 }
+
+/// A checker for spends that check no signatures: it answers every `CHECKLOCKTIMEVERIFY`
+/// with `satisfied` and records the lock time it was asked about.
+struct LockTimeChecker {
+    satisfied: bool,
+    asked: Cell<Option<i64>>,
+}
+
+impl LockTimeChecker {
+    fn new(satisfied: bool) -> Self {
+        Self {
+            satisfied,
+            asked: Cell::new(None),
+        }
+    }
+}
+
+impl SignatureChecker for LockTimeChecker {
+    fn check_signature(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &script::Code,
+    ) -> Result<bool, interpreter::Error> {
+        unreachable!("these spends check no signatures")
+    }
+
+    fn check_lock_time(&self, lock_time: i64) -> bool {
+        self.asked.set(Some(lock_time));
+        self.satisfied
+    }
+}
+
+const CHECKLOCKTIMEVERIFY: u8 = 0xb1;
+/// `OP_NOP3`, which Bitcoin's BIP 112 made `CHECKSEQUENCEVERIFY` and Zcash did not.
+const NOP3: u8 = 0xb2;
+
+/// `<lock_time> CHECKLOCKTIMEVERIFY DROP 1`, with `lock_time` pushed as `encoded`.
+fn lock_time_body(encoded: &[u8]) -> Vec<u8> {
+    let mut body = push(encoded);
+    body.extend([CHECKLOCKTIMEVERIFY, DROP, number(1)]);
+    body
+}
+
+/// Spends `body` with no arguments, returning the result and the lock time the checker was
+/// asked about.
+fn run_lock_time(satisfied: bool, body: &[u8]) -> (Result<bool, Error>, Option<i64>) {
+    let checker = LockTimeChecker::new(satisfied);
+    let result = run_with(&checker, &[], body);
+    (result, checker.asked.get())
+}
+
+/// A PQ spend takes no flags, and `CHECKLOCKTIMEVERIFY` is enforced in it regardless: the
+/// argument reaches the caller's checker, whose answer decides the spend.
+#[test]
+fn checklocktimeverify_is_enforced_through_the_callers_checker() {
+    for lock_time in [0, 16, 500, 499_999_999, 500_000_000, 0x7f_ffff_ffff] {
+        let body = lock_time_body(&crate::num::serialize(lock_time));
+        assert_eq!(run_lock_time(true, &body), (Ok(true), Some(lock_time)));
+        let (result, asked) = run_lock_time(false, &body);
+        assert!(
+            failed_with(&result, interpreter::Error::UnsatisfiedLockTime),
+            "lock time {lock_time}"
+        );
+        assert_eq!(asked, Some(lock_time));
+    }
+}
+
+/// The rules on the argument itself hold before the checker is asked anything.
+#[test]
+fn checklocktimeverify_rejects_a_bad_argument_without_asking_the_checker() {
+    let (result, asked) = run_lock_time(true, &lock_time_body(&crate::num::serialize(-1)));
+    assert!(failed_with(&result, interpreter::Error::NegativeLockTime));
+    assert_eq!(asked, None);
+
+    // 500 with a superfluous zero byte: every number a PQ script reads is minimal.
+    let non_minimal = vec![0xf4, 0x01, 0x00];
+    let (result, asked) = run_lock_time(true, &lock_time_body(&non_minimal));
+    assert!(failed_with(
+        &result,
+        interpreter::Error::Num(crate::num::Error::NonMinimalEncoding(Some(non_minimal)))
+    ));
+    assert_eq!(asked, None);
+
+    // 2^39 takes six bytes, past the five that `CHECKLOCKTIMEVERIFY` reads.
+    let (result, asked) = run_lock_time(
+        true,
+        &lock_time_body(&crate::num::serialize(0x80_0000_0000)),
+    );
+    assert!(failed_with(
+        &result,
+        interpreter::Error::Num(crate::num::Error::Overflow {
+            max_size: 5,
+            actual: 6
+        })
+    ));
+    assert_eq!(asked, None);
+}
+
+#[test]
+fn checklocktimeverify_in_a_branch_that_does_not_run_is_not_checked() {
+    let mut body = vec![0x00, IF];
+    body.extend(lock_time_body(&crate::num::serialize(500)));
+    body.extend([DROP, ENDIF, number(1)]);
+    assert_eq!(run_lock_time(false, &body), (Ok(true), None));
+}
+
+/// `0xb2` stays `OP_NOP3` in a PQ script: it checks no relative lock time, and since no flag
+/// discourages upgradable NOPs, it is allowed.
+#[test]
+fn nop3_is_still_a_nop() {
+    let mut body = push(&crate::num::serialize(500));
+    body.extend([NOP3, DROP, number(1)]);
+    assert_eq!(run_lock_time(false, &body), (Ok(true), None));
+}

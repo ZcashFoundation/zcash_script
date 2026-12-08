@@ -824,3 +824,40 @@ mod stack_payload_tests {
         assert_eq!(stack.payload_bytes, 0);
     }
 }
+
+/// `CallbackTransactionSignatureChecker::check_lock_time` exists without
+/// `signature-validation`, for checkers of other signature schemes, so it is tested without it.
+#[cfg(test)]
+mod lock_time_tests {
+    use super::{CallbackTransactionSignatureChecker, LOCKTIME_THRESHOLD};
+
+    fn checker(lock_time: i64, is_final: bool) -> CallbackTransactionSignatureChecker<'static> {
+        CallbackTransactionSignatureChecker {
+            sighash: &|_, _| None,
+            lock_time,
+            is_final,
+        }
+    }
+
+    #[test]
+    fn a_lock_time_is_satisfied_by_a_later_one_of_the_same_kind() {
+        let height = checker(1_000, false);
+        assert!(height.check_lock_time(0));
+        assert!(height.check_lock_time(1_000));
+        assert!(!height.check_lock_time(1_001));
+        assert!(!height.check_lock_time(LOCKTIME_THRESHOLD));
+
+        let time = checker(LOCKTIME_THRESHOLD + 1_000, false);
+        assert!(time.check_lock_time(LOCKTIME_THRESHOLD));
+        assert!(time.check_lock_time(LOCKTIME_THRESHOLD + 1_000));
+        assert!(!time.check_lock_time(LOCKTIME_THRESHOLD + 1_001));
+        assert!(!time.check_lock_time(1_000));
+    }
+
+    #[test]
+    fn a_final_input_satisfies_no_lock_time() {
+        let height = checker(1_000, true);
+        assert!(!height.check_lock_time(0));
+        assert!(!height.check_lock_time(1_000));
+    }
+}
