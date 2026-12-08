@@ -1016,3 +1016,68 @@ fn nop3_is_still_a_nop() {
     body.extend([NOP3, DROP, number(1)]);
     assert_eq!(run_lock_time(false, &body), (Ok(true), None));
 }
+
+/// The limits on an input script's shape: at least one push, at most 1,000, no `OP_RESERVED`, and a
+/// body of at most 10,000 bytes.
+#[test]
+fn scan_enforces_the_input_script_limits() {
+    let run = |input: &[u8]| eval_script(&SpendingInput::scan(input)?, SIZES, &Signer::new());
+
+    assert_eq!(run(&[]), Err(Error::MissingBody));
+    assert!(SpendingInput::scan(&[0; 1_000]).is_ok());
+    assert!(SpendingInput::scan(&[0; 1_001]).is_err());
+
+    // The body `DROP 1`, after an `OP_RESERVED` and after a push of the byte 0x50.
+    assert_eq!(run(&[0x50, 0x02, DROP, 0x51]), Err(Error::NotPushOnly));
+    assert_eq!(run(&[0x01, 0x50, 0x02, DROP, 0x51]), Ok(true));
+
+    // A body of `size` bytes: skipped one-byte pushes, then `1`.
+    let body = |size: usize| [vec![0x00, IF], vec![0x51; size - 4], vec![ENDIF, 0x51]].concat();
+    assert_eq!(run(&push(&body(10_000))), Ok(true));
+    assert_eq!(
+        run(&push(&body(10_001))),
+        Err(script::Error::ScriptSize(Some(10_001)).into())
+    );
+}
+
+/// `CHECKPQSIGADD` reads a number of at most four bytes, and can push a longer one.
+#[test]
+fn checksigadd_reads_at_most_four_bytes() {
+    let run = |n: &[u8], rest: &[u8]| {
+        let body = [push(n), push(&key(1)), vec![CHECKSIGADD], rest.to_vec()].concat();
+        let input = [push(&sig(1)), push(&body)].concat();
+        eval_script(
+            &SpendingInput::scan(&input).expect("the input is push-only"),
+            SIZES,
+            &Signer::new(),
+        )
+    };
+    const EQUAL: u8 = 0x87;
+    let two_to_the_31 = [0x00, 0x00, 0x00, 0x80, 0x00];
+    let equals = [push(&two_to_the_31), vec![EQUAL]].concat();
+
+    assert_eq!(run(&[0xff, 0xff, 0xff, 0x7f], &equals), Ok(true));
+    assert!(run(&two_to_the_31, &[]).is_err());
+}
+
+/// The opcodes that drop an argument or move it to the alternate stack and back take one of any
+/// size.
+#[test]
+fn dropping_and_alternate_stack_opcodes_take_long_items() {
+    let long = push(&[7; super::MAX_ARGUMENT_BYTES]);
+    for (arguments, body) in [
+        (vec![&long], vec![DROP, 0x51]),
+        (vec![&long, &long], vec![0x6d, 0x51]),
+        (vec![&long, &long], vec![NIP]),
+        (vec![&long], vec![0x6b, 0x6c]),
+    ] {
+        let mut input: Vec<u8> = arguments.into_iter().flatten().copied().collect();
+        input.extend(push(&body));
+        let spend = SpendingInput::scan(&input).expect("the input is push-only");
+        assert_eq!(
+            eval_script(&spend, SIZES, &Signer::new()),
+            Ok(true),
+            "{body:x?}"
+        );
+    }
+}
