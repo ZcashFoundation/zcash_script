@@ -13,6 +13,7 @@ use crate::{num, script, signature};
 /// Any error that can happen during interpretation of a single opcode.
 #[allow(missing_docs)]
 #[derive(Clone, PartialEq, Eq, Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("OP_RETURN encountered")]
     OpReturn,
