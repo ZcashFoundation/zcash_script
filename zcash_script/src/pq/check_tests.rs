@@ -3,8 +3,8 @@
 //! 160-bit hashes and every copy opcode but `DUP`), and that legacy scripts keep their
 //! meaning.
 //!
-//! A stand-in signer keeps these exact and fast: a signature is valid when every byte but its
-//! last, the hash type, equals the first byte of its four-byte key, and every check with a
+//! A stand-in signer keeps these exact and fast: a signature is valid when every byte
+//! equals the first byte of its four-byte key, and every check with a
 //! non-empty signature that reaches the signer is counted, so each test can assert both the
 //! outcome and how much cryptography ran.
 
@@ -25,7 +25,7 @@ use crate::{
     script,
 };
 
-/// The stand-in signature size, without its hash type byte: what each check costs.
+/// The stand-in signature size: what each check costs.
 const SIG: usize = 100;
 const KEY: usize = 4;
 const SIZES: SchemeSizes = SchemeSizes {
@@ -88,9 +88,9 @@ impl SignatureChecker for Signer {
         _: &script::Code,
     ) -> Result<bool, interpreter::Error> {
         // The evaluator decides declines and wrong sizes itself, before any check reaches here.
-        assert_eq!((signature.len(), public_key.len()), (SIG + 1, KEY));
+        assert_eq!((signature.len(), public_key.len()), (SIG, KEY));
         self.checks.set(self.checks.get() + 1);
-        Ok(signature[..SIG].iter().all(|byte| *byte == public_key[0]))
+        Ok(signature.iter().all(|byte| *byte == public_key[0]))
     }
 
     fn check_lock_time(&self, _: i64) -> bool {
@@ -102,11 +102,9 @@ fn key(id: u8) -> Vec<u8> {
     vec![id; KEY]
 }
 
-/// A valid signature by `key(id)`, naming `SIGHASH_ALL`.
+/// A valid signature by `key(id)`.
 fn sig(id: u8) -> Vec<u8> {
-    let mut signature = vec![id; SIG];
-    signature.push(SIGHASH_ALL);
-    signature
+    vec![id; SIG]
 }
 
 /// The shortest push of `data`, as both the input and a script body must use.
@@ -742,55 +740,45 @@ fn each_check(signature: &[u8]) -> Vec<(u8, Result<bool, Error>, usize)> {
 }
 
 #[test]
-fn every_checking_opcode_requires_sighash_all_before_the_signer_runs() {
+fn every_checking_opcode_passes_the_full_signature_to_the_checker() {
     for (opcode, result, checks) in each_check(&sig(1)) {
         assert_eq!((result, checks), (Ok(true), 1), "{opcode:#x}");
     }
-    // NONE, SINGLE and the ANYONECANPAY forms of all three, though the signer would accept
-    // every one of these signatures: the evaluator refuses them, not the signer.
-    for hash_type in [0x02, 0x03, 0x81, 0x82, 0x83] {
-        let mut renamed = sig(1);
-        *renamed.last_mut().unwrap() = hash_type;
-        for (opcode, result, checks) in each_check(&renamed) {
-            assert!(
-                failed_with(&result, interpreter::Error::SigHashNotAll),
-                "{opcode:#x} with hash type {hash_type:#04x}: {result:?}"
-            );
-            assert_eq!(checks, 0, "{opcode:#x}");
-        }
-    }
-    // A byte that is no hash type at all is reported as that.
-    let mut undefined = sig(1);
-    *undefined.last_mut().unwrap() = 0x04;
-    for (opcode, result, checks) in each_check(&undefined) {
+    // Mutating the last byte invalidates the signature in the checker, not as a hash type.
+    let mut invalid = sig(1);
+    *invalid.last_mut().unwrap() = 0x81;
+    for (opcode, result, checks) in each_check(&invalid) {
         assert!(
-            matches!(
-                result,
-                Err(Error::Script(script::Error::Interpreter(
-                    _,
-                    interpreter::Error::SignatureEncoding(_)
-                )))
-            ),
+            failed_with(&result, interpreter::Error::PqNullFail),
+            "{opcode:#x}: {result:?}"
+        );
+        assert_eq!(checks, 1, "{opcode:#x}");
+    }
+    // Appending the former trailing SIGHASH_ALL byte fails the signature size check before
+    // the signer runs.
+    let mut suffixed = sig(1);
+    suffixed.push(SIGHASH_ALL);
+    for (opcode, result, checks) in each_check(&suffixed) {
+        assert!(
+            failed_with(&result, interpreter::Error::PqSignatureSize),
             "{opcode:#x}: {result:?}"
         );
         assert_eq!(checks, 0, "{opcode:#x}");
     }
 }
 
-/// A check is charged to the input's byte budget before its signature is examined, and the
-/// hash type is part of the signature. So a refused hash type in an input that cannot pay for
-/// the check is reported as over budget, and as a refused hash type only once it is paid for.
+/// A check is charged to the input's byte budget before its signature is examined.
 #[test]
-fn a_refused_hash_type_is_reported_after_the_budget_charge() {
+fn an_invalid_signature_is_checked_after_the_budget_charge() {
     let mut body = push(&key(1));
     body.push(CHECKSIG);
-    let mut renamed = sig(1);
-    *renamed.last_mut().unwrap() = 0x81;
+    let mut invalid = sig(1);
+    *invalid.last_mut().unwrap() = 0x81;
     let run_with = |input_bytes| {
         let signer = Signer::new();
         let budget = CheckBudget::new(input_bytes, SIZES.signature_bytes);
         let result = eval_body(
-            &push(&renamed),
+            &push(&invalid),
             &script::Code(body.clone()),
             SIZES,
             &signer,
@@ -802,8 +790,8 @@ fn a_refused_hash_type_is_reported_after_the_budget_charge() {
     assert!(failed_with(&result, interpreter::Error::PqCheckBudget));
     assert_eq!(checks, 0);
     let (result, checks) = run_with(SIG);
-    assert!(failed_with(&result, interpreter::Error::SigHashNotAll));
-    assert_eq!(checks, 0);
+    assert!(failed_with(&result, interpreter::Error::PqNullFail));
+    assert_eq!(checks, 1);
 }
 
 #[test]
@@ -901,8 +889,7 @@ fn the_scheme_sizes_hold_whatever_the_checker_accepts() {
     }
     // One byte either side; much shorter, and the input could not pay for the check.
     for signature_bytes in [SIG - 1, SIG + 1] {
-        let mut signature = vec![1; signature_bytes];
-        signature.push(SIGHASH_ALL);
+        let signature = vec![1; signature_bytes];
         assert!(
             failed_with(
                 &run_lenient(signature, KEY),

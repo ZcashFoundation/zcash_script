@@ -7,8 +7,11 @@
 //! claims about how many keys and checks a threshold body may have.
 //!
 //! No Bonsai implementation is used. The stand-in signer accepts a signature exactly when
-//! every byte but its hash type equals the first byte of the key, which keeps the sizes real
+//! every byte equals the first byte of the key, which keeps the sizes real
 //! and the checks countable.
+//!
+//! Signature pushes omit the trailing `SIGHASH_ALL` byte (tracking valargroup/zips#59 and
+//! zakura-core/common#865 ahead of zcash/zips#1518).
 
 use alloc::{vec, vec::Vec};
 use core::{cell::Cell, num::NonZeroUsize};
@@ -23,7 +26,7 @@ use crate::{interpreter, script};
 
 /// `PublicKeyBytes`, the size of a Bonsai public key.
 const PUBLIC_KEY_BYTES: usize = 40;
-/// `SignatureBytes`, the size of a Bonsai signature, without its hash type.
+/// `SignatureBytes`, the size of a Bonsai signature.
 const SIGNATURE_BYTES: usize = 7_812;
 /// Bonsai's sizes.
 const SIZES: SchemeSizes = SchemeSizes {
@@ -32,7 +35,7 @@ const SIZES: SchemeSizes = SchemeSizes {
 };
 const OP_NUMEQUAL: u8 = 0x9c;
 
-/// Accepts a signature when every byte but its hash type equals the key's first byte, and
+/// Accepts a signature when every byte equals the key's first byte, and
 /// counts the checks with a non-empty signature that reach it.
 struct Signer {
     checks: Cell<usize>,
@@ -48,12 +51,10 @@ impl SignatureChecker for Signer {
         // The evaluator decides declines and wrong sizes itself, before any check reaches here.
         assert_eq!(
             (signature.len(), public_key.len()),
-            (SIGNATURE_BYTES + 1, PUBLIC_KEY_BYTES)
+            (SIGNATURE_BYTES, PUBLIC_KEY_BYTES)
         );
         self.checks.set(self.checks.get() + 1);
-        Ok(signature[..SIGNATURE_BYTES]
-            .iter()
-            .all(|byte| *byte == public_key[0]))
+        Ok(signature.iter().all(|byte| *byte == public_key[0]))
     }
 
     fn check_lock_time(&self, _: i64) -> bool {
@@ -65,11 +66,9 @@ fn key(id: u8) -> Vec<u8> {
     vec![id; PUBLIC_KEY_BYTES]
 }
 
-/// A valid signature by `key(id)`, with its `SIGHASH_ALL` byte.
+/// A valid bare signature by `key(id)`.
 fn sig(id: u8) -> Vec<u8> {
-    let mut signature = vec![id; SIGNATURE_BYTES];
-    signature.push(SIGHASH_ALL);
-    signature
+    vec![id; SIGNATURE_BYTES]
 }
 
 /// The ZIP's k-of-n template: `<K1> CHECKPQSIG <K2> CHECKPQSIGADD … <Kn> CHECKPQSIGADD <k>
@@ -120,7 +119,7 @@ fn failed_with(result: &Result<bool, Error>, expected: interpreter::Error) -> bo
 }
 
 /// "Worked example": the single-key body of the ZIP's key, its commitment, and the
-/// 7,859-byte input script that spends it with one check.
+/// 7,858-byte bare-signature input script that spends it with one check.
 #[test]
 fn the_worked_example() {
     let public_key = hex::decode(
@@ -138,23 +137,40 @@ fn the_worked_example() {
         "28e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
     );
 
-    let mut signature = vec![public_key[0]; SIGNATURE_BYTES];
-    signature.push(SIGHASH_ALL);
-    let input = input_script(&[signature], &body);
-    // "a push of the signature followed by the byte 0x01 (4d 85 1e, then 7,813 bytes), and a
-    // push of the body (2a, then 42 bytes)"
-    assert_eq!(input[..3], [0x4d, 0x85, 0x1e]);
-    assert_eq!(input[3 + SIGNATURE_BYTES + 1], 0x2a);
-    assert_eq!(input.len(), 7_859);
+    let signature = vec![public_key[0]; SIGNATURE_BYTES];
+    let input = input_script(&[signature.clone()], &body);
+    // A push of the bare signature (4d 84 1e, then 7,812 bytes), and a push of the body
+    // (2a, then 42 bytes).
+    assert_eq!(input[..3], [0x4d, 0x84, 0x1e]);
+    assert_eq!(input[3 + SIGNATURE_BYTES], 0x2a);
+    assert_eq!(input.len(), 7_858);
     assert_eq!(budget_of(&input), 1);
-    assert_eq!(signature_check_count(&script::Code(body)), 1);
+    assert_eq!(signature_check_count(&script::Code(body.clone())), 1);
     assert_eq!(sigop_count_of(&input), 1);
 
     assert_eq!(spend(&input), (Ok(true), 1));
+
+    // The former 7,813-byte encoding (signature + trailing SIGHASH_ALL byte) exceeds
+    // MAX_ARGUMENT_BYTES and is rejected.
+    let mut suffixed = signature;
+    suffixed.push(SIGHASH_ALL);
+    let old_input = input_script(&[suffixed], &body);
+    assert_eq!(old_input.len(), 7_859);
+    let scanned = SpendingInput::scan(&old_input).expect("scan finds body");
+    assert_eq!(
+        eval_script(
+            &scanned,
+            SIZES,
+            &Signer {
+                checks: Cell::new(0),
+            }
+        ),
+        Err(Error::PushSize)
+    );
 }
 
 /// "Single-key body": a 2-of-3, spent with one argument per key in reverse order of the keys,
-/// is a 128-byte body and a 15,763-byte input script that buys two checks.
+/// is a 128-byte body and a 15,761-byte bare-signature input script that buys two checks.
 #[test]
 fn a_two_of_three() {
     let body = threshold(&[key(0xa), key(0xb), key(0xc)], 2);
@@ -163,7 +179,7 @@ fn a_two_of_three() {
 
     // A and C sign; B declines.
     let input = input_script(&[sig(0xc), vec![], sig(0xa)], &body);
-    assert_eq!(input.len(), 15_763);
+    assert_eq!(input.len(), 15_761);
     assert_eq!(budget_of(&input), 2);
     // Three checking opcodes, but the input pays for only two.
     assert_eq!(sigop_count_of(&input), 2);

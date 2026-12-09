@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `SIGHASH_ALL` hash type to a checksig operation, as ZIP 248 requires for v7 transactions.
 - `interpreter::Error::SigHashNotAll`
 - The `pq` module, which evaluates scripts spending post-quantum transparent outputs, per the draft
-  ZIP in zcash/zips#1518. The draft is still changing, and this module may change with it.
+  ZIP in zcash/zips#1518 (and the bare-signature proposal valargroup/zips#59 / zakura-core/common#865,
+  where PQ signature opcodes pass the raw signature with no trailing hash type byte and
+  `pq::MAX_ARGUMENT_BYTES` is 7,812). The draft is still changing, and this module may change with it.
 - `interpreter::Error::{StackBytes, PqLegacyCheckSig, PqMultisig, Pq160BitHash, PqCopyOpcode,
   PqDupSize, PqOperandSize, PqCheckBudget, PqNullFail, PqMinimalIf, PqSignatureSize}`
 - `interpreter::CallbackTransactionSignatureChecker::check_lock_time`
