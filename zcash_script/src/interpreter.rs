@@ -187,8 +187,6 @@ bitflags::bitflags! {
         /// Passing a nonempty signature whose hash type is not `SIGHASH_ALL` to a checksig operation causes script
         /// failure, even if the operation never checks that signature. This is a consensus rule for transparent inputs
         /// of v7 transactions ([ZIP 248](https://zips.z.cash/zip-0248)).
-        ///
-        /// The C++ implementation doesn’t support this flag.
         const SigHashAllOnly = 1 << 10;
     }
 }

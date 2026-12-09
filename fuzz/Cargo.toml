@@ -9,12 +9,11 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-libzcash_script = { workspace = true, features = ["test-dependencies"] }
 zcash_script = { workspace = true, features = ["test-dependencies"] }
 
 [[bin]]
-name = "compare"
-path = "fuzz_targets/compare.rs"
+name = "eval"
+path = "fuzz_targets/eval.rs"
 test = false
 doc = false
 bench = false

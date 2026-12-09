@@ -238,13 +238,10 @@ pub mod testing {
         Script,
     };
 
-    /// Ensures that flags represent a supported state. This avoids crashes in the C++ code, which
-    /// break various tests.
+    /// Ensures that flags represent a supported state, so tests that generate arbitrary flags don’t
+    /// panic.
     pub fn repair_flags(flags: interpreter::Flags) -> interpreter::Flags {
-        // The C++ implementation doesn’t have this rule.
-        let flags = flags - interpreter::Flags::SigHashAllOnly;
-        // TODO: The C++ implementation fails an assert (interpreter.cpp:1097) if `CleanStack` is
-        //       set without `P2SH`.
+        // Evaluation asserts that `CleanStack` is only set with `P2SH`, as Bitcoin did.
         if flags.contains(interpreter::Flags::CleanStack) {
             flags & interpreter::Flags::P2SH
         } else {
@@ -341,19 +338,17 @@ mod tests {
     #[cfg(feature = "signature-validation")]
     use super::{
         test_vectors::test_vectors,
-        testing::{missing_sighash, run_test_vector},
+        testing::{invalid_sighash, missing_sighash, run_test_vector, sighash},
     };
     #[cfg(feature = "signature-validation")]
     use crate::{
-        interpreter::CallbackTransactionSignatureChecker,
-        pv,
-        script::Asm,
-        testing::{AUTHORED_SCRIPT, SCRIPT},
+        interpreter::CallbackTransactionSignatureChecker, pv, script::Asm, testing::AUTHORED_SCRIPT,
     };
     use crate::{
+        interpreter::{Flags, NullSignatureChecker},
         opcode::Operation,
         script::{Code, Evaluable},
-        testing::SCRIPT_PUBKEY,
+        testing::{SCRIPT, SCRIPT_PUBKEY},
         Opcode,
     };
 
@@ -379,6 +374,58 @@ mod tests {
                 &|pubkey| Ok(pubkey.sig_op_count(false)),
             )
         }
+    }
+
+    #[cfg(feature = "signature-validation")]
+    #[test]
+    fn it_works() {
+        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+        let ret = SCRIPT.eval(
+            flags,
+            &CallbackTransactionSignatureChecker {
+                sighash: &sighash,
+                lock_time: 2410374,
+                is_final: true,
+            },
+        );
+        assert_eq!(ret, Ok(true));
+    }
+
+    #[test]
+    fn it_fails_with_null_checker() {
+        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+        let ret = SCRIPT.eval(flags, &NullSignatureChecker());
+        assert_eq!(ret, Ok(false));
+    }
+
+    #[cfg(feature = "signature-validation")]
+    #[test]
+    fn it_fails_on_invalid_sighash() {
+        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+        let ret = SCRIPT.eval(
+            flags,
+            &CallbackTransactionSignatureChecker {
+                sighash: &invalid_sighash,
+                lock_time: 2410374,
+                is_final: true,
+            },
+        );
+        assert_eq!(ret, Ok(false));
+    }
+
+    #[cfg(feature = "signature-validation")]
+    #[test]
+    fn it_fails_on_missing_sighash() {
+        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+        let ret = SCRIPT.eval(
+            flags,
+            &CallbackTransactionSignatureChecker {
+                sighash: &missing_sighash,
+                lock_time: 2410374,
+                is_final: true,
+            },
+        );
+        assert_eq!(ret, Ok(false));
     }
 
     // Without signature validation, `to_asm` can’t decode the signatures’ sighash types.

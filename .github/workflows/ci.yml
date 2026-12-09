@@ -79,12 +79,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: true
-      # - name: install LLVM on Linux
-      #   if: matrix.os == 'ubuntu-latest'
-      #   run: sudo apt-get install llvm-dev libclang-dev clang
-      # - name: install LLVM on Mac
-      #   if: matrix.os == 'macOS-latest'
-      #   run: brew install llvm
       - run: rustup target add x86_64-pc-windows-msvc
         if: matrix.os == 'windows-latest'
       - uses: actions-rs/cargo@v1
@@ -96,47 +90,6 @@ jobs:
         if: matrix.os != 'windows-latest'
         with:
           command: test
-
-  # With `--cfg rust_secp_no_symbol_renaming`, the Rust `secp256k1` bindings resolve against
-  # the libsecp256k1 that libzcash_script builds, so a binary links a single copy of it. Only
-  # a binary that links libzcash_script provides that library, so this tests libzcash_script,
-  # whose tests check the Rust interpreter against the C++ one. It then checks that each test
-  # binary contains the unprefixed libsecp256k1 and no code from the copy that
-  # `secp256k1-sys` builds under its symbol prefix.
-  test-single-libsecp256k1:
-    name: Test Suite (single libsecp256k1)
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: --cfg rust_secp_no_symbol_renaming
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: true
-      - run: cargo test -p libzcash_script
-      - name: Check that the test binaries link a single libsecp256k1
-        shell: bash
-        run: |
-          set -euo pipefail
-          binaries=$(cargo test -p libzcash_script --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable')
-          if [ -z "$binaries" ]; then
-            echo "::error::no libzcash_script test binaries were built"
-            exit 1
-          fi
-          status=0
-          for binary in $binaries; do
-            symbols=$(nm --defined-only "$binary")
-            prefixed=$(grep -c ' [Tt] rustsecp256k1_v0_' <<< "$symbols" || true)
-            if [ "$prefixed" -ne 0 ]; then
-              echo "::error::$binary contains $prefixed functions from the prefixed libsecp256k1"
-              status=1
-            fi
-            if ! grep -q ' [Tt] secp256k1_ecdsa_verify$' <<< "$symbols"; then
-              echo "::error::$binary does not contain the unprefixed libsecp256k1"
-              status=1
-            fi
-          done
-          exit "$status"
 
   build-nodefault:
     name: Build target ${{ matrix.target }}
@@ -260,6 +213,6 @@ jobs:
       #     - rust-lang/rust#95240
       #     - https://rust-lang.zulipchat.com/#narrow/channel/187780-t-compiler.2Fllvm/topic/Compile.20time.20blowup.20associated.20with.20asan.3F
       - name: build
-        run: cargo fuzz build --sanitizer none compare
+        run: cargo fuzz build --sanitizer none eval
       - name: fuzz
-        run: cargo fuzz run --sanitizer none compare -- -max_len=20000 -max_total_time=100
+        run: cargo fuzz run --sanitizer none eval -- -max_len=20000 -max_total_time=100
