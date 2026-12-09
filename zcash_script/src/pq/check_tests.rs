@@ -87,7 +87,6 @@ impl SignatureChecker for Signer {
         &self,
         signature: &[u8],
         public_key: &[u8],
-        _: &script::Code,
     ) -> Result<bool, interpreter::Error> {
         // The evaluator decides declines and wrong sizes itself, before any check reaches here.
         assert_eq!((signature.len(), public_key.len()), (SIG, KEY));
@@ -853,12 +852,7 @@ fn the_neighbours_of_the_pq_opcodes_are_not_defined() {
 fn the_scheme_sizes_hold_whatever_the_checker_accepts() {
     struct AcceptsEverything;
     impl SignatureChecker for AcceptsEverything {
-        fn check_signature(
-            &self,
-            _: &[u8],
-            _: &[u8],
-            _: &script::Code,
-        ) -> Result<bool, interpreter::Error> {
+        fn check_signature(&self, _: &[u8], _: &[u8]) -> Result<bool, interpreter::Error> {
             Ok(true)
         }
 
@@ -919,12 +913,7 @@ impl LockTimeChecker {
 }
 
 impl SignatureChecker for LockTimeChecker {
-    fn check_signature(
-        &self,
-        _: &[u8],
-        _: &[u8],
-        _: &script::Code,
-    ) -> Result<bool, interpreter::Error> {
+    fn check_signature(&self, _: &[u8], _: &[u8]) -> Result<bool, interpreter::Error> {
         unreachable!("these spends check no signatures")
     }
 

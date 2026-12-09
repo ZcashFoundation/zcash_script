@@ -204,13 +204,19 @@ pub struct SchemeSizes {
 /// [`SignatureChecker::check_lock_time`] for `CHECKLOCKTIMEVERIFY`. No PQ opcode reaches the
 /// legacy [`interpreter::SignatureChecker`]'s signature check.
 pub trait SignatureChecker {
-    /// Checks `signature` against `public_key` for a spend of `script_code`.
+    /// Checks `signature` against `public_key` for the input being spent.
     ///
     /// The evaluator calls this only for a non-empty signature, once it has applied every
     /// other rule of the check. It has charged the check to the input's budget, and required
     /// `public_key` to be [`SchemeSizes::public_key_bytes`] long and `signature` to be
     /// [`SchemeSizes::signature_bytes`] long, so only the cryptography is left. A PQ
     /// signature carries no hash type byte.
+    ///
+    /// Under ZIP 273 ("Signed message"), an implementation verifies `signature` with the
+    /// scheme, passing two byte strings: the input's ZIP 248 signature digest as the message,
+    /// and the 6-byte ASCII string `ZcashT` as the context, the same on every network and for
+    /// every format and scheme. The digest commits to the spent coin, its commitment included,
+    /// so the body is not passed here.
     ///
     /// An empty `signature` is how a key declines to sign. The evaluator decides that one
     /// alone, with no cryptography, as false for a well-formed key.
@@ -221,7 +227,6 @@ pub trait SignatureChecker {
         &self,
         signature: &[u8],
         public_key: &[u8],
-        script_code: &script::Code,
     ) -> Result<bool, interpreter::Error>;
 
     /// Returns whether the spending transaction satisfies a `CHECKLOCKTIMEVERIFY` argument of
@@ -235,12 +240,7 @@ pub trait SignatureChecker {
 /// scheme's checker must do real cryptography.
 #[cfg(test)]
 impl SignatureChecker for interpreter::NullSignatureChecker {
-    fn check_signature(
-        &self,
-        _: &[u8],
-        _: &[u8],
-        _: &script::Code,
-    ) -> Result<bool, interpreter::Error> {
+    fn check_signature(&self, _: &[u8], _: &[u8]) -> Result<bool, interpreter::Error> {
         Ok(false)
     }
 
@@ -308,7 +308,6 @@ impl BudgetedChecker<'_> {
         &self,
         signature: &[u8],
         public_key: &[u8],
-        script_code: &script::Code,
     ) -> Result<bool, interpreter::Error> {
         if signature.is_empty() {
             return self.check_public_key_size(public_key).map(|()| false);
@@ -323,10 +322,7 @@ impl BudgetedChecker<'_> {
         self.check_public_key_size(public_key)?;
         if signature.len() != self.sizes.signature_bytes.get() {
             Err(interpreter::Error::PqSignatureSize)
-        } else if self
-            .caller_checker
-            .check_signature(signature, public_key, script_code)?
-        {
+        } else if self.caller_checker.check_signature(signature, public_key)? {
             Ok(true)
         } else {
             Err(interpreter::Error::PqNullFail)
@@ -397,7 +393,6 @@ impl PqCheckOpcode {
     fn run_on_stack(
         self,
         checker: &BudgetedChecker<'_>,
-        script: &script::Code,
         stack: &mut Stack<Vec<u8>>,
     ) -> Result<(), interpreter::Error> {
         match self {
@@ -405,7 +400,7 @@ impl PqCheckOpcode {
             Self::Sig | Self::SigVerify => {
                 let public_key = stack.pop()?;
                 let signature = stack.pop()?;
-                let signed = checker.charge_and_check(&signature, &public_key, script)?;
+                let signed = checker.charge_and_check(&signature, &public_key)?;
                 if self == Self::Sig {
                     stack.push(if signed { alloc::vec![1] } else { Vec::new() });
                     Ok(())
@@ -421,7 +416,7 @@ impl PqCheckOpcode {
                 let public_key = stack.pop()?;
                 let count = num::parse(&stack.pop()?, true, None)?;
                 let signature = stack.pop()?;
-                let signed = checker.charge_and_check(&signature, &public_key, script)?;
+                let signed = checker.charge_and_check(&signature, &public_key)?;
                 stack.push(num::serialize(count + i64::from(signed)));
                 Ok(())
             }
@@ -701,7 +696,7 @@ impl script::iter::Instruction for PqInstruction<'_> {
                 // An operation like any other, counted whether or not its branch executes.
                 state.increment_op_count(1)?;
                 if interpreter::should_exec(&state.vexec) {
-                    check.run_on_stack(budgeted_checker, script, &mut state.stack)?;
+                    check.run_on_stack(budgeted_checker, &mut state.stack)?;
                 }
                 Ok(state)
             }
@@ -1206,12 +1201,7 @@ mod tests {
     fn executed_pq_checks_stop_at_the_operation_limit() {
         struct CountingChecker(core::cell::Cell<usize>);
         impl SignatureChecker for CountingChecker {
-            fn check_signature(
-                &self,
-                _: &[u8],
-                _: &[u8],
-                _: &script::Code,
-            ) -> Result<bool, interpreter::Error> {
+            fn check_signature(&self, _: &[u8], _: &[u8]) -> Result<bool, interpreter::Error> {
                 self.0.set(self.0.get() + 1);
                 Ok(false)
             }

@@ -43,7 +43,6 @@ impl SignatureChecker for Signer {
         &self,
         signature: &[u8],
         public_key: &[u8],
-        _: &script::Code,
     ) -> Result<bool, interpreter::Error> {
         // The evaluator decides declines and wrong sizes itself, before any check reaches here.
         assert_eq!(
