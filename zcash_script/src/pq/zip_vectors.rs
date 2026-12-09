@@ -1,4 +1,4 @@
-//! The examples of the draft ZIP "Post-Quantum Transparent Protocol" (zcash/zips#1518), at the
+//! The examples of ZIP 273, "Post-Quantum Transparent Protocol" (zcash/zips#1518), at the
 //! real Bonsai sizes.
 //!
 //! These pin the numbers the ZIP states, in its "Single-key body" and "Worked example"

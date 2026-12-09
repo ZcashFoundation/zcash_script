@@ -116,8 +116,10 @@ impl<T: Into<opcode::PossiblyBad> + opcode::Evaluable + Clone> Instruction for T
 /// Executes parsed instructions with the caller's verifier.
 ///
 /// With a `stack_byte_limit`, also fails as soon as the primary and alternate stacks together
-/// hold more payload bytes than that, which bounds memory when a PQ script copies its large
-/// arguments. The legacy evaluator passes `None`. Parsing limits and final spending conditions
+/// hold more payload bytes than that, before the first instruction or after any. A PQ script
+/// passes ZIP 273's `MaxStackBytes`, which states its memory bound directly; under the ZIP's
+/// other limits its stacks hold at most 278,600 bytes, so the limit is not reached today. The
+/// legacy evaluator passes `None`. Parsing limits and final spending conditions
 /// remain with the caller.
 pub fn eval<T: Instruction>(
     mut iter: impl Iterator<Item = Result<T, script::Error>>,

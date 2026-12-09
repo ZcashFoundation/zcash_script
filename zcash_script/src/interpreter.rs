@@ -124,7 +124,8 @@ pub enum Error {
     /// element, or an executed `OP_SWAP`, `OP_ROT`, `OP_2SWAP`, `OP_2ROT` or `OP_ROLL` would
     /// reorder one. A signature-size argument can be consumed by a PQ check, not hashed,
     /// compared, reordered or tested for truth by an opcode; only the final result's truth is
-    /// read whatever its length, once per input. The error carries the opcode that failed.
+    /// read whatever its length, once per input. The enclosing [`crate::script::Error::Interpreter`]
+    /// names the opcode that failed.
     #[error("this opcode takes items of at most 520 bytes in a PQ script")]
     PqOperandSize,
 

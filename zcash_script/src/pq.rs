@@ -1,4 +1,5 @@
-//! Evaluation of the scripts that spend post-quantum (PQ) transparent outputs.
+//! Evaluation of the scripts that spend post-quantum (PQ) transparent outputs, as ZIP 273
+//! ("Post-Quantum Transparent Protocol") specifies.
 //!
 //! The caller authenticates the script against the output's commitment and supplies the
 //! verifier. This module only runs the script. Legacy parsers and evaluators keep their
@@ -35,17 +36,18 @@
 //! 2^80 evaluations, and Grover's algorithm finds a preimage in about 2^80 quantum
 //! evaluations; for SHA-256, and for the 32-byte commitment, both are about 2^128. Practical
 //! collisions are known for SHA-1. SHA extensions accelerate SHA-1 and SHA-256 but not
-//! RIPEMD-160, which on such CPUs makes it the costliest hash per byte of an argument of up
-//! to [`MAX_ARGUMENT_BYTES`]. `SHA256` and `HASH256` remain. A hash lock that pairs with a
+//! RIPEMD-160, which on such CPUs makes it the costliest of the three per byte hashed.
+//! `SHA256` and `HASH256` remain. A hash lock that pairs with a
 //! `HASH160` lock elsewhere can use `SHA256` of the same preimage: `HASH160(x)` is
 //! `RIPEMD160(SHA256(x))`, so the other party can check that the two locks match from the
 //! SHA-256 digest alone. Legacy scripts keep all three opcodes.
 //!
 //! Of the opcodes that copy stack items, a PQ script keeps only `DUP` and `IFDUP`, which
 //! copies the top item only when it is true. `2DUP`, `3DUP`, `OVER`, `2OVER`, `PICK` and
-//! `TUCK` are invalid wherever they appear in it, executed or not. Three years of Zcash
-//! mainnet, December 2023 to December 2026, ran none of the six in any transparent input,
-//! while `DUP` copied only public keys for pay-to-public-key-hash. Leaving them out keeps
+//! `TUCK` are invalid wherever they appear in it, executed or not. None of the six ran in
+//! any of the 164,332,016 transparent inputs of Zcash mainnet up to block 3,653,787, while
+//! `DUP` copied only 33- and 65-byte items, almost always public keys for
+//! pay-to-public-key-hash. Leaving them out keeps
 //! the PQ interpreter's surface to what scripts use; a later network upgrade can allow one
 //! when a script needs it. Legacy scripts keep all eight.
 //!
@@ -143,7 +145,8 @@ pub const OP_CHECKPQSIGADD: u8 = 0xbc;
 pub const MAX_INPUT_SCRIPT_BYTES: usize = 170 * 1024;
 /// One Bonsai signature, the largest argument an input script may push.
 pub const MAX_ARGUMENT_BYTES: usize = 7_812;
-/// Combined primary and alternate stack payload bytes, checked after every opcode.
+/// Combined primary and alternate stack payload bytes, checked before the first opcode and
+/// after every opcode.
 pub const MAX_STACK_BYTES: usize = 1024 * 1024;
 /// The longest item an executed `DUP` or `IFDUP` may take: the legacy limit on a stack
 /// element.
@@ -531,8 +534,8 @@ fn reject_160_bit_hashes(op: PossiblyBad) -> Result<PossiblyBad, script::Error> 
 /// `PICK` and `TUCK`), which are invalid anywhere in a PQ script, executed or not, and
 /// returns every other opcode unchanged.
 ///
-/// No Zcash transparent input ran any of them in three years of mainnet; `DUP` and `IFDUP`
-/// remain.
+/// No transparent input of Zcash mainnet up to block 3,653,787 ran any of them; `DUP` and
+/// `IFDUP` remain.
 fn reject_copy_opcodes(op: PossiblyBad) -> Result<PossiblyBad, script::Error> {
     match op {
         PossiblyBad::Good(Opcode::Operation(
