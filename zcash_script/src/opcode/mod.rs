@@ -874,9 +874,10 @@ impl Operation {
             Self::OP_TUCK => state.stack.rinsert(1, state.stack.rget(0)?.clone()),
 
             // (in -- in size)
-            Self::OP_SIZE => state.stack.rget(0).cloned().map(|v| {
+            // Reads only the length, so a PQ argument longer than 520 bytes is not copied.
+            Self::OP_SIZE => state.stack.rget(0).map(Vec::len).map(|len| {
                 state.stack.push(num::serialize(
-                    i64::try_from(v.len()).expect("stack element size <= PushValue::MAX_SIZE"),
+                    i64::try_from(len).expect("a stack item's length fits in an `i64`"),
                 ))
             }),
 
