@@ -137,9 +137,6 @@ pub const OP_CHECKPQSIGVERIFY: u8 = 0xbb;
 /// Only PQ scripts define it; legacy scripts decode it as an unknown opcode.
 pub const OP_CHECKPQSIGADD: u8 = 0xbc;
 
-/// The implicit signing mode for PQ sighash variant 0.
-pub const SIGHASH_ALL: u8 = 0x01;
-
 /// The largest input script, including all arguments and the final pushed body.
 /// It fits twenty Bonsai signature pushes and a maximum-size body, or twenty-two
 /// pushes with a smaller body. [`MAX_INPUT_CHECKS`] still limits checks to twenty.
@@ -212,8 +209,8 @@ pub trait SignatureChecker {
     /// The evaluator calls this only for a non-empty signature, once it has applied every
     /// other rule of the check. It has charged the check to the input's budget, and required
     /// `public_key` to be [`SchemeSizes::public_key_bytes`] long and `signature` to be
-    /// [`SchemeSizes::signature_bytes`] long, so only the cryptography is left. Variant 0
-    /// signs with implicit [`SIGHASH_ALL`]; the checker receives the raw signature.
+    /// [`SchemeSizes::signature_bytes`] long, so only the cryptography is left. A PQ
+    /// signature carries no hash type byte.
     ///
     /// An empty `signature` is how a key declines to sign. The evaluator decides that one
     /// alone, with no cryptography, as false for a well-formed key.

@@ -75,9 +75,8 @@ pub enum Error {
     #[error("public key type error")]
     PubKeyType,
 
-    /// A nonempty signature without the `SIGHASH_ALL` hash type, where only that hash
-    /// type is allowed: under [`Flags::SigHashAllOnly`] in this evaluator, or in a
-    /// post-quantum spend, which allows `SIGHASH_ALL` alone and takes no flags.
+    /// A nonempty signature without the `SIGHASH_ALL` hash type, under
+    /// [`Flags::SigHashAllOnly`].
     #[error("signature hash type is not SIGHASH_ALL")]
     SigHashNotAll,
 

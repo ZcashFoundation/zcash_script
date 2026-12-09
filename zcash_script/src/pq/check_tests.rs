@@ -18,7 +18,7 @@ use sha2::Sha256;
 use super::{
     eval_body, eval_script, signature_check_count, CheckBudget, Error, SchemeSizes,
     SignatureChecker, SpendingInput, MAX_INPUT_CHECKS, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
-    OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
+    OP_CHECKPQSIGVERIFY,
 };
 use crate::{
     interpreter::{self, Flags},
@@ -28,6 +28,8 @@ use crate::{
 /// The stand-in signature size: what each check costs.
 const SIG: usize = 100;
 const KEY: usize = 4;
+/// The `SIGHASH_ALL` byte that PQ signatures carried before ZIP 273 dropped it.
+const FORMER_HASH_TYPE: u8 = 0x01;
 const SIZES: SchemeSizes = SchemeSizes {
     public_key_bytes: KEY,
     signature_bytes: NonZeroUsize::MIN.saturating_add(SIG - 1),
@@ -754,10 +756,10 @@ fn every_checking_opcode_passes_the_full_signature_to_the_checker() {
         );
         assert_eq!(checks, 1, "{opcode:#x}");
     }
-    // Appending the former trailing SIGHASH_ALL byte fails the signature size check before
+    // Appending the former trailing hash type byte fails the signature size check before
     // the signer runs.
     let mut suffixed = sig(1);
-    suffixed.push(SIGHASH_ALL);
+    suffixed.push(FORMER_HASH_TYPE);
     for (opcode, result, checks) in each_check(&suffixed) {
         assert!(
             failed_with(&result, interpreter::Error::PqSignatureSize),

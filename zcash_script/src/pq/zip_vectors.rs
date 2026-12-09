@@ -9,9 +9,6 @@
 //! No Bonsai implementation is used. The stand-in signer accepts a signature exactly when
 //! every byte equals the first byte of the key, which keeps the sizes real
 //! and the checks countable.
-//!
-//! Signature pushes omit the trailing `SIGHASH_ALL` byte (tracking valargroup/zips#59 and
-//! zakura-core/common#865 ahead of zcash/zips#1518).
 
 use alloc::{vec, vec::Vec};
 use core::{cell::Cell, num::NonZeroUsize};
@@ -20,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     check_tests::push, eval_script, signature_check_count, Error, SchemeSizes, SignatureChecker,
-    SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, SIGHASH_ALL,
+    SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
 };
 use crate::{interpreter, script};
 
@@ -34,6 +31,8 @@ const SIZES: SchemeSizes = SchemeSizes {
     signature_bytes: NonZeroUsize::MIN.saturating_add(SIGNATURE_BYTES - 1),
 };
 const OP_NUMEQUAL: u8 = 0x9c;
+/// The `SIGHASH_ALL` byte that PQ signatures carried before ZIP 273 dropped it.
+const FORMER_HASH_TYPE: u8 = 0x01;
 
 /// Accepts a signature when every byte equals the key's first byte, and
 /// counts the checks with a non-empty signature that reach it.
@@ -150,10 +149,10 @@ fn the_worked_example() {
 
     assert_eq!(spend(&input), (Ok(true), 1));
 
-    // The former 7,813-byte encoding (signature + trailing SIGHASH_ALL byte) exceeds
+    // The former 7,813-byte encoding (signature + trailing hash type byte) exceeds
     // MAX_ARGUMENT_BYTES and is rejected.
     let mut suffixed = signature;
-    suffixed.push(SIGHASH_ALL);
+    suffixed.push(FORMER_HASH_TYPE);
     let old_input = input_script(&[suffixed], &body);
     assert_eq!(old_input.len(), 7_859);
     let scanned = SpendingInput::scan(&old_input).expect("scan finds body");
