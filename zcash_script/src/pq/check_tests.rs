@@ -1081,3 +1081,105 @@ fn dropping_and_alternate_stack_opcodes_take_long_items() {
         );
     }
 }
+
+const TOALTSTACK: u8 = 0x6b;
+/// `OP_RETURN`, which ends a script that executes it.
+const RETURN: u8 = 0x6a;
+
+/// A literal in the body is at most 520 bytes even in a branch that does not run: only an
+/// argument can be longer.
+#[test]
+fn a_literal_over_520_bytes_is_invalid_even_where_it_does_not_run() {
+    let with_literal = |size: usize| {
+        let mut body = vec![0x00, IF];
+        body.extend(push(&vec![1; size]));
+        body.extend([ENDIF, number(1)]);
+        run(&[], &body).0
+    };
+    assert_eq!(with_literal(520), Ok(true));
+    assert_eq!(
+        with_literal(521),
+        Err(Error::Script(script::Error::Opcode(
+            crate::opcode::Error::PushSize(Some(521))
+        )))
+    );
+}
+
+/// Only a push the body executes must be minimal: one in a branch that does not run may be
+/// spelled any way.
+#[test]
+fn a_push_must_be_minimal_only_where_it_runs() {
+    // `PUSHDATA1 0x01 0x20`, where the single byte 0x20 has the shorter `0x01 0x20`.
+    let non_minimal = [0x4c, 0x01, 0x20];
+    let mut skipped = vec![0x00, IF];
+    skipped.extend(non_minimal);
+    skipped.extend([DROP, ENDIF, number(1)]);
+    assert_eq!(run(&[], &skipped).0, Ok(true));
+
+    let mut executed = non_minimal.to_vec();
+    executed.extend([DROP, number(1)]);
+    assert!(failed_with(
+        &run(&[], &executed).0,
+        interpreter::Error::MinimalData
+    ));
+}
+
+/// Runs `body` on `arguments` empty items, past the 1,000 pushes an input script allows, so
+/// that the item limit itself is what fails.
+fn run_on_empty_items(arguments: usize, body: &[u8]) -> Result<bool, Error> {
+    eval_body(
+        &vec![0x00; arguments],
+        &script::Code(body.to_vec()),
+        SIZES,
+        &Signer::new(),
+        CheckBudget::new(0, SIZES.signature_bytes),
+    )
+}
+
+/// The 1,000-item limit holds before the first opcode, and after each one, over the main and
+/// alternate stacks together.
+#[test]
+fn the_item_limit_counts_both_stacks_from_the_start() {
+    let stack_size = |result: &Result<bool, Error>| {
+        matches!(
+            result,
+            Err(Error::Script(script::Error::Interpreter(
+                _,
+                interpreter::Error::StackSize(_)
+            )))
+        )
+    };
+    // 1,001 arguments fail before the body runs, though it would drop one of them.
+    assert!(stack_size(&run_on_empty_items(1_001, &[DROP])));
+    // 1,000 are allowed until the body pushes one more.
+    let result = run_on_empty_items(1_000, &[number(1)]);
+    assert!(stack_size(&result), "{result:?}");
+    let result = run_on_empty_items(1_000, &[DROP]);
+    assert!(!stack_size(&result), "{result:?}");
+    // 999 items and two pushes would fit on the main stack alone, after one item moves to the
+    // alternate stack, but not across both.
+    let result = run_on_empty_items(999, &[TOALTSTACK, number(1), number(1)]);
+    assert!(stack_size(&result), "{result:?}");
+    let result = run_on_empty_items(999, &[TOALTSTACK, number(1)]);
+    assert!(!stack_size(&result), "{result:?}");
+}
+
+/// The final rule reads the main stack only: the alternate stack may keep items.
+#[test]
+fn items_left_on_the_alternate_stack_do_not_count_as_final_items() {
+    assert_eq!(run(&[], &[number(1), TOALTSTACK, number(1)]).0, Ok(true));
+    assert_eq!(
+        run(&[], &[number(1), number(1)]).0,
+        Err(Error::Script(script::Error::CleanStack))
+    );
+}
+
+/// No P2SH: the body runs once, and a final item that spells a script is only an item. Run
+/// as a script, `RETURN` would fail the spend.
+#[test]
+fn the_final_item_is_never_run_as_a_script() {
+    assert_eq!(run(&[], &push(&[RETURN])).0, Ok(true));
+    let mut returning = push(&[RETURN]);
+    returning.push(RETURN);
+    assert!(run(&[], &returning).0.is_err());
+}
