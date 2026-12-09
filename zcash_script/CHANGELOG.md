@@ -29,6 +29,7 @@ the final release.
 ### Changed
 
 - `interpreter::Error` is now `#[non_exhaustive]`, so new variants are no longer breaking changes.
+- `testing::repair_flags` no longer removes `interpreter::Flags::SigHashAllOnly`.
 - `interpreter::CallbackTransactionSignatureChecker` no longer requires `signature-validation`;
   without that feature it exists but doesn't implement `interpreter::SignatureChecker`.
 - `pattern::pay_to_script_hash` and `descriptor::sh` now return a `Result`, failing for redeem scripts
