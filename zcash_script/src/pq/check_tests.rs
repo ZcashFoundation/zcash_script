@@ -16,9 +16,9 @@ use sha1::Sha1;
 use sha2::Sha256;
 
 use super::{
-    check_body, eval_body, eval_script, signature_check_count, CheckBudget, Error, SchemeSizes,
-    SignatureChecker, SpendingInput, MAX_INPUT_CHECKS, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
-    OP_CHECKPQSIGVERIFY,
+    check_body, eval_body, eval_script, script_commitment, signature_check_count, CheckBudget,
+    Error, SchemeSizes, SignatureChecker, SpendingInput, MAX_INPUT_CHECKS, OP_CHECKPQSIG,
+    OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
 };
 use crate::{
     interpreter::{self, Flags},
@@ -159,7 +159,7 @@ fn run_with(
 ) -> Result<bool, Error> {
     let input = input_script(arguments, body);
     let spend = SpendingInput::scan(&input).expect("the input scans");
-    eval_script(&spend, SIZES, checker)
+    eval_script(&spend, &script_commitment(spend.body()), SIZES, checker)
 }
 
 /// The check budget of a real input carrying these arguments and this body.
@@ -1010,7 +1010,15 @@ fn nop3_is_still_a_nop() {
 /// body of at most 10,000 bytes.
 #[test]
 fn scan_enforces_the_input_script_limits() {
-    let run = |input: &[u8]| eval_script(&SpendingInput::scan(input)?, SIZES, &Signer::new());
+    let run = |input: &[u8]| {
+        let spend = SpendingInput::scan(input)?;
+        eval_script(
+            &spend,
+            &script_commitment(spend.body()),
+            SIZES,
+            &Signer::new(),
+        )
+    };
 
     assert_eq!(run(&[]), Err(Error::MissingBody));
     assert!(SpendingInput::scan(&[0; 1_000]).is_ok());
@@ -1035,8 +1043,10 @@ fn checksigadd_reads_at_most_four_bytes() {
     let run = |n: &[u8], rest: &[u8]| {
         let body = [push(n), push(&key(1)), vec![CHECKSIGADD], rest.to_vec()].concat();
         let input = [push(&sig(1)), push(&body)].concat();
+        let spend = SpendingInput::scan(&input).expect("the input is push-only");
         eval_script(
-            &SpendingInput::scan(&input).expect("the input is push-only"),
+            &spend,
+            &script_commitment(spend.body()),
             SIZES,
             &Signer::new(),
         )
@@ -1064,7 +1074,12 @@ fn dropping_and_alternate_stack_opcodes_take_long_items() {
         input.extend(push(&body));
         let spend = SpendingInput::scan(&input).expect("the input is push-only");
         assert_eq!(
-            eval_script(&spend, SIZES, &Signer::new()),
+            eval_script(
+                &spend,
+                &script_commitment(spend.body()),
+                SIZES,
+                &Signer::new()
+            ),
             Ok(true),
             "{body:x?}"
         );
@@ -1305,4 +1320,27 @@ fn every_body_check_body_refuses_fails_a_spend() {
             }
         }
     }
+}
+
+/// A spend must reveal the body its coin commits to: one that brings a body of its own, even
+/// `1`, which any arguments satisfy, fails before anything runs.
+#[test]
+fn a_body_other_than_the_committed_one_fails_before_it_runs() {
+    let committed = threshold(&[key(1)], 1);
+    let commitment = script_commitment(&committed);
+    let spend = |arguments: &[Vec<u8>], body: &[u8]| {
+        let input = input_script(arguments, body);
+        let signer = Signer::new();
+        let spend = SpendingInput::scan(&input).expect("the input scans");
+        (
+            eval_script(&spend, &commitment, SIZES, &signer),
+            signer.checks.get(),
+        )
+    };
+    assert_eq!(spend(&[sig(1)], &committed), (Ok(true), 1));
+    assert_eq!(spend(&[], &[number(1)]), (Err(Error::Commitment), 0));
+    // The committed body's own spend, with one byte of the body changed.
+    let mut altered = committed.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert_eq!(spend(&[sig(1)], &altered), (Err(Error::Commitment), 0));
 }

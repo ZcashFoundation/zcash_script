@@ -14,8 +14,8 @@ use alloc::{vec, vec::Vec};
 use core::{cell::Cell, num::NonZeroUsize};
 
 use super::{
-    check_tests::push, eval_script, signature_check_count, Error, SchemeSizes, SignatureChecker,
-    SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
+    check_tests::push, eval_script, script_commitment, signature_check_count, Error, SchemeSizes,
+    SignatureChecker, SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
 };
 use crate::{interpreter, script};
 
@@ -98,7 +98,7 @@ fn spend(input: &[u8]) -> (Result<bool, Error>, usize) {
     let signer = Signer {
         checks: Cell::new(0),
     };
-    let result = eval_script(&scanned, SIZES, &signer);
+    let result = eval_script(&scanned, &script_commitment(scanned.body()), SIZES, &signer);
     (result, signer.checks.get())
 }
 
@@ -128,13 +128,8 @@ fn the_worked_example() {
         hex::encode(&body),
         "28c7dafd90b356690c2fc2e5f89bbe5174172acde077a719deace0852d8a65eec1bbb72d4c40759d07ba"
     );
-    // BLAKE2b-256 of the body, personalized with "ZcashIP273Script".
-    let commitment = blake2b_simd::Params::new()
-        .hash_length(32)
-        .personal(b"ZcashIP273Script")
-        .hash(&body);
     assert_eq!(
-        commitment.to_hex().as_str(),
+        hex::encode(script_commitment(&body)),
         "40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
     );
 
@@ -161,6 +156,7 @@ fn the_worked_example() {
     assert_eq!(
         eval_script(
             &scanned,
+            &script_commitment(scanned.body()),
             SIZES,
             &Signer {
                 checks: Cell::new(0),

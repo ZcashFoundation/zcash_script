@@ -1,8 +1,8 @@
 //! Evaluation of the scripts that spend post-quantum (PQ) transparent outputs, as ZIP 273
 //! ("Post-Quantum Transparent Protocol") specifies.
 //!
-//! The caller authenticates the script against the output's commitment and supplies the
-//! verifier. This module only runs the script. Legacy parsers and evaluators keep their
+//! The caller supplies the coin's commitment and the verifier. This module checks the script
+//! against the commitment and runs it. Legacy parsers and evaluators keep their
 //! existing limits.
 //!
 //! Only the push-only input may hold larger items, up to [`MAX_ARGUMENT_BYTES`] each, so that it
@@ -91,9 +91,9 @@
 //!
 //! ## How a spend runs
 //!
-//! The caller first finds the script with [`SpendingInput::scan`] and checks it against the
-//! output's commitment. [`eval_script`] then runs it on the shared legacy interpreter, with
-//! the PQ rules added around it:
+//! The caller first finds the script with [`SpendingInput::scan`]. [`eval_script`] checks it
+//! against the coin's commitment, then runs it on the shared legacy interpreter, with the PQ
+//! rules added around it:
 //!
 //! 1. `parse_input_stack` reads the input's pushes onto the starting stack, refusing
 //!    anything that is not a push in its shortest encoding.
@@ -189,6 +189,9 @@ pub enum Error {
     /// The input script pushes nothing, so it has no body.
     #[error("PQ input script has no push")]
     MissingBody,
+    /// The body the input reveals is not the one the coin commits to.
+    #[error("PQ body does not match the coin's commitment")]
+    Commitment,
     /// Existing script parsing or execution rules rejected the spending program.
     #[error("spending script failed: {0}")]
     Script(#[from] script::Error),
@@ -907,9 +910,9 @@ fn parse_input_stack(mut bytes: &[u8]) -> Result<Stack<Vec<u8>>, Error> {
 /// A non-executing, allocation-free scan of a push-only input script, which finds the body it
 /// reveals in its final push.
 ///
-/// A spend runs in three steps: [`SpendingInput::scan`], then the caller checks
-/// [`SpendingInput::body`] against the output's commitment, then [`eval_script`] runs the
-/// body on [`SpendingInput::arguments`]. [`SpendingInput::sigop_count`] gives what the input
+/// A spend runs in two steps: [`SpendingInput::scan`], then [`eval_script`], which checks
+/// [`SpendingInput::body`] against the coin's commitment and runs it on
+/// [`SpendingInput::arguments`]. [`SpendingInput::sigop_count`] gives what the input
 /// adds to its block's signature operation count.
 pub struct SpendingInput<'a> {
     arguments: &'a [u8],
@@ -993,11 +996,12 @@ impl<'a> SpendingInput<'a> {
     }
 }
 
-/// Runs the body `spend` reveals on its arguments, with the check budget its whole input
-/// script buys under a scheme of `sizes`.
+/// Checks that the body `spend` reveals is the one `commitment` names, and runs it on its
+/// arguments with the check budget its whole input script buys under a scheme of `sizes`.
 ///
-/// This runs whatever body the input reveals, so call it only once [`SpendingInput::body`]
-/// has been checked against the output's commitment.
+/// `commitment` is the `commitment` field of the PQ coin being spent. A body that does not
+/// hash to it fails with [`Error::Commitment`] before anything runs, so no spend can
+/// substitute a body of its own.
 ///
 /// The caller selects the verifier and the sizes of its scheme; no script bytes can select or
 /// downgrade either. A false final stack item returns `Ok(false)`; parsing/encoding errors,
@@ -1008,16 +1012,37 @@ impl<'a> SpendingInput<'a> {
 /// relay-policy flags are added.
 pub fn eval_script(
     spend: &SpendingInput<'_>,
+    commitment: &[u8; COMMITMENT_BYTES],
     sizes: SchemeSizes,
     checker: &dyn SignatureChecker,
 ) -> Result<bool, Error> {
-    eval_body(
-        spend.arguments(),
-        &script::Code(spend.body().to_vec()),
-        sizes,
-        checker,
-        spend.budget(sizes),
-    )
+    if script_commitment(spend.body()) == *commitment {
+        eval_body(
+            spend.arguments(),
+            &script::Code(spend.body().to_vec()),
+            sizes,
+            checker,
+            spend.budget(sizes),
+        )
+    } else {
+        Err(Error::Commitment)
+    }
+}
+
+/// The size of a format 0 commitment, ZIP 273's `CommitmentBytes`.
+pub const COMMITMENT_BYTES: usize = 32;
+
+/// The commitment a format 0 PQ output makes to `body`: its BLAKE2b-256 hash, personalized
+/// with `ZcashIP273Script`, as ZIP 273 ("PQ outputs") specifies. A wallet pays to a body with
+/// this; [`eval_script`] checks a spend against it.
+pub fn script_commitment(body: &[u8]) -> [u8; COMMITMENT_BYTES] {
+    let hash = blake2b_simd::Params::new()
+        .hash_length(COMMITMENT_BYTES)
+        .personal(b"ZcashIP273Script")
+        .hash(body);
+    let mut commitment = [0; COMMITMENT_BYTES];
+    commitment.copy_from_slice(hash.as_bytes());
+    commitment
 }
 
 /// [`eval_script`], with the arguments, the body, and the budget supplied separately, so the
