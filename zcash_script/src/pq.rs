@@ -163,6 +163,7 @@ pub const MAX_INPUT_CHECKS: usize = 20;
 
 /// Failure before or during PQ script execution.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The input script exceeds [`MAX_INPUT_SCRIPT_BYTES`].
     #[error("PQ input exceeds {MAX_INPUT_SCRIPT_BYTES} bytes")]
