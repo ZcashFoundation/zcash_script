@@ -45,6 +45,7 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+blake2b_simd.workspace = true
 hex = { workspace = true, features = ["std"] }
 lazy_static.workspace = true
 

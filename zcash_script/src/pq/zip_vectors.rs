@@ -13,8 +13,6 @@
 use alloc::{vec, vec::Vec};
 use core::{cell::Cell, num::NonZeroUsize};
 
-use sha2::{Digest, Sha256};
-
 use super::{
     check_tests::push, eval_script, signature_check_count, Error, SchemeSizes, SignatureChecker,
     SpendingInput, MAX_INPUT_SCRIPT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD,
@@ -131,9 +129,14 @@ fn the_worked_example() {
         hex::encode(&body),
         "28c7dafd90b356690c2fc2e5f89bbe5174172acde077a719deace0852d8a65eec1bbb72d4c40759d07ba"
     );
+    // BLAKE2b-256 of the body, personalized with "ZcashIP273Script".
+    let commitment = blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(b"ZcashIP273Script")
+        .hash(&body);
     assert_eq!(
-        hex::encode(Sha256::digest(&body)),
-        "28e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e"
+        commitment.to_hex().as_str(),
+        "40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
     );
 
     let signature = vec![public_key[0]; SIGNATURE_BYTES];

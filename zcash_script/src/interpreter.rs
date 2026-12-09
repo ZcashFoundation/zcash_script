@@ -102,7 +102,7 @@ pub enum Error {
 
     /// `OP_RIPEMD160`, `OP_SHA1` and `OP_HASH160` are invalid anywhere in a PQ script,
     /// executed or not. Their 160-bit results give about 2^80 resistance to collisions and
-    /// to a quantum preimage search, against about 2^128 for the SHA-256 commitment.
+    /// to a quantum preimage search, against about 2^128 for the 32-byte commitment.
     #[error("OP_RIPEMD160, OP_SHA1 and OP_HASH160 are invalid in PQ scripts; use OP_SHA256")]
     Pq160BitHash,
 
