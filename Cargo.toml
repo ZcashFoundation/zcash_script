@@ -31,7 +31,7 @@ repository = "https://github.com/ZcashFoundation/zcash_script"
 
 [workspace.dependencies]
 # Intra-workspace dependencies
-zcash_script = { version = "0.6", path = "zcash_script" }
+zcash_script = { version = "0.7.0-pre.0", path = "zcash_script" }
 
 # Digests
 blake2b_simd = { version = "1", default-features = false }
