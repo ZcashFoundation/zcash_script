@@ -75,9 +75,72 @@ pub enum Error {
     #[error("public key type error")]
     PubKeyType,
 
-    /// A nonempty signature without the `SIGHASH_ALL` hash type, under [`Flags::SigHashAllOnly`].
+    /// A nonempty signature without the `SIGHASH_ALL` hash type, under
+    /// [`Flags::SigHashAllOnly`].
     #[error("signature hash type is not SIGHASH_ALL")]
     SigHashNotAll,
+
+    /// A PQ signature had a length other than its scheme's fixed one.
+    #[error("invalid PQ signature length")]
+    PqSignatureSize,
+
+    /// The PQ evaluator bounds bytes as well as the legacy item count.
+    #[error("PQ script stack byte limit exceeded")]
+    StackBytes,
+
+    /// `OP_CHECKSIG` and `OP_CHECKSIGVERIFY` are invalid anywhere in a PQ script, executed
+    /// or not: a PQ script checks signatures only with its own opcodes, so a legacy opcode
+    /// never takes a second meaning there.
+    #[error("OP_CHECKSIG and OP_CHECKSIGVERIFY are invalid in PQ scripts; use OP_CHECKPQSIG")]
+    PqLegacyCheckSig,
+
+    /// `OP_CHECKMULTISIG` and `OP_CHECKMULTISIGVERIFY` are invalid anywhere in a PQ
+    /// script: they check ECDSA signatures, which a PQ coin must never accept, and they
+    /// cannot say in advance how many checks they will run.
+    #[error("multisig opcodes are invalid in PQ scripts; use OP_CHECKPQSIGADD")]
+    PqMultisig,
+
+    /// `OP_RIPEMD160`, `OP_SHA1` and `OP_HASH160` are invalid anywhere in a PQ script,
+    /// executed or not. Their 160-bit results give about 2^80 resistance to collisions and
+    /// to a quantum preimage search, against about 2^128 for the 32-byte commitment.
+    #[error("OP_RIPEMD160, OP_SHA1 and OP_HASH160 are invalid in PQ scripts; use OP_SHA256")]
+    Pq160BitHash,
+
+    /// `OP_2DUP`, `OP_3DUP`, `OP_OVER`, `OP_2OVER`, `OP_PICK` and `OP_TUCK` are invalid
+    /// anywhere in a PQ script, executed or not. `OP_DUP` and `OP_IFDUP` are the only
+    /// opcodes that copy a stack item there.
+    #[error("copy opcodes other than OP_DUP and OP_IFDUP are invalid in PQ scripts")]
+    PqCopyOpcode,
+
+    /// An executed `OP_DUP` or `OP_IFDUP` in a PQ script found an item longer than 520
+    /// bytes, the legacy limit on a stack element. A PQ input may push items up to a
+    /// signature's length, but these copy at most what a legacy script could; `OP_IFDUP`
+    /// refuses such an item even when it is false.
+    #[error("OP_DUP and OP_IFDUP take at most 520 bytes in a PQ script")]
+    PqDupSize,
+
+    /// An executed `OP_SHA256`, `OP_HASH256`, `OP_EQUAL`, `OP_EQUALVERIFY` or `OP_VERIFY`
+    /// in a PQ script would read an item longer than 520 bytes, the legacy limit on a stack
+    /// element, or an executed `OP_SWAP`, `OP_ROT`, `OP_2SWAP`, `OP_2ROT` or `OP_ROLL` would
+    /// reorder one. A signature-size argument can be consumed by a PQ check, not hashed,
+    /// compared, reordered or tested for truth by an opcode; only the final result's truth is
+    /// read whatever its length, once per input. The enclosing [`crate::script::Error::Interpreter`]
+    /// names the opcode that failed.
+    #[error("this opcode takes items of at most 520 bytes in a PQ script")]
+    PqOperandSize,
+
+    /// A PQ spend ran more signature checks than its input pays for.
+    #[error("PQ signature checks exceed the input's byte budget")]
+    PqCheckBudget,
+
+    /// A non-empty PQ signature failed. Only an empty signature may evaluate to false.
+    #[error("non-empty PQ signature failed")]
+    PqNullFail,
+
+    /// A PQ `IF` or `NOTIF` was given something other than an empty item or `0x01`, so a
+    /// third party could have swapped it for another value of the same truth.
+    #[error("PQ IF/NOTIF argument must be empty or 0x01")]
+    PqMinimalIf,
 
     // softfork safeness
     #[error("discouraged upgradable NOP encountered")]
@@ -121,7 +184,6 @@ impl From<signature::Error> for Error {
     }
 }
 
-#[cfg(feature = "signature-validation")]
 /// Threshold for lock_time: below this value it is interpreted as block number,
 /// otherwise as UNIX timestamp.
 const LOCKTIME_THRESHOLD: i64 = 500_000_000; // Tue Nov  5 00:53:20 1985 UTC
@@ -226,7 +288,9 @@ impl SignatureChecker for NullSignatureChecker {
 
 /// A signature checker that uses a callback to get necessary information about the transaction
 /// involved.
-#[cfg(feature = "signature-validation")]
+///
+/// The type and its lock-time rule are available without `signature-validation`, for checkers
+/// that verify other signature schemes; only its ECDSA [`SignatureChecker`] impl needs it.
 #[derive(Copy, Clone)]
 pub struct CallbackTransactionSignatureChecker<'a> {
     /// The callback to be used to calculate the sighash.
@@ -256,7 +320,36 @@ pub(crate) fn cast_to_bool(vch: &[u8]) -> bool {
 /// Script is a stack machine (like Forth) that evaluates a predicate returning a bool indicating
 /// valid or not.  There are no loops.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Stack<T>(Vec<T>);
+pub struct Stack<T> {
+    items: Vec<T>,
+    /// The sum of the items' [`StackItem::payload_len`]. Every change to `items` goes through
+    /// the methods below, which keep it exact, so the post-quantum stack-byte limit is checked
+    /// without rescanning the stack after each opcode.
+    payload_bytes: usize,
+}
+
+mod sealed {
+    /// An element of a [`super::Stack`]. Public only so that it can bound `Stack`'s
+    /// methods; this module is private, so no other crate can name or implement it.
+    pub trait StackItem {
+        /// Returns the bytes this element counts toward its stack's payload total.
+        fn payload_len(&self) -> usize;
+    }
+}
+use sealed::StackItem;
+
+impl StackItem for Vec<u8> {
+    fn payload_len(&self) -> usize {
+        self.len()
+    }
+}
+
+/// Conditional flags carry no payload.
+impl StackItem for bool {
+    fn payload_len(&self) -> usize {
+        0
+    }
+}
 
 // NB: This isn’t in `impl Stack`, because that requires us to specify type parameters, even though
 //     this value doesn’t care about them.
@@ -265,15 +358,18 @@ pub(crate) const MAX_STACK_DEPTH: usize = 1000;
 
 /// Wraps a Vec (or whatever underlying implementation we choose in a way that matches the C++ impl
 /// and provides us some decent chaining)
-impl<T> Stack<T> {
+impl<T: StackItem> Stack<T> {
     /// Creates an empty stack.
     pub(crate) fn new() -> Self {
-        Stack(vec![])
+        Stack {
+            items: vec![],
+            payload_bytes: 0,
+        }
     }
 
     /// Fail if the Stack doesn’t contain at least `min` elements.
     pub(crate) fn check_len(&self, min: usize) -> Result<(), Error> {
-        let len = self.0.len();
+        let len = self.items.len();
         if min <= len {
             Ok(())
         } else {
@@ -282,7 +378,7 @@ impl<T> Stack<T> {
     }
 
     fn rindex(&self, i: usize) -> Result<usize, Error> {
-        let len = self.0.len();
+        let len = self.items.len();
         if i < len {
             Ok(len - i - 1)
         } else {
@@ -294,55 +390,56 @@ impl<T> Stack<T> {
     /// `rget(0)` returns the top element.
     pub(crate) fn rget(&self, i: usize) -> Result<&T, Error> {
         let idx = self.rindex(i)?;
-        self.0.get(idx).ok_or(Error::InvalidStackOperation(None))
+        self.items
+            .get(idx)
+            .ok_or(Error::InvalidStackOperation(None))
     }
 
     /// Removes and returns the top element from the stack.
     pub(crate) fn pop(&mut self) -> Result<T, Error> {
-        self.0
+        let value = self
+            .items
             .pop()
-            .ok_or(Error::InvalidStackOperation(Some((0, self.0.len()))))
+            .ok_or(Error::InvalidStackOperation(Some((0, self.items.len()))))?;
+        self.payload_bytes -= value.payload_len();
+        Ok(value)
     }
 
     /// Adds a new element to the top of the stack.
     pub(crate) fn push(&mut self, value: T) {
-        self.0.push(value)
+        self.payload_bytes += value.payload_len();
+        self.items.push(value)
     }
 
     /// Returns the number of elements in the stack.
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.items.len()
     }
 
     /// Returns an iterator over the stack.
     fn iter(&self) -> Iter<'_, T> {
-        self.0.iter()
-    }
-
-    /// Returns a mutable reference to the last element of the stack.
-    pub(crate) fn last_mut(&mut self) -> Result<&mut T, Error> {
-        let len = self.0.len();
-        self.0
-            .last_mut()
-            .ok_or(Error::InvalidStackOperation(Some((0, len))))
+        self.items.iter()
     }
 
     /// Returns a reference to the last element of the stack.
     pub(crate) fn last(&self) -> Result<&T, Error> {
-        self.0
+        self.items
             .last()
-            .ok_or(Error::InvalidStackOperation(Some((0, self.0.len()))))
+            .ok_or(Error::InvalidStackOperation(Some((0, self.items.len()))))
     }
 
     /// Removes an element from the stack, counting from the right.
     pub(crate) fn rremove(&mut self, start: usize) -> Result<T, Error> {
-        self.rindex(start).map(|rstart| self.0.remove(rstart))
+        let value = self.rindex(start).map(|rstart| self.items.remove(rstart))?;
+        self.payload_bytes -= value.payload_len();
+        Ok(value)
     }
 
     /// Inserts an element at the given index, counting from the right.
     pub(crate) fn rinsert(&mut self, i: usize, element: T) -> Result<(), Error> {
         let ri = self.rindex(i)?;
-        self.0.insert(ri, element);
+        self.payload_bytes += element.payload_len();
+        self.items.insert(ri, element);
         Ok(())
     }
 
@@ -369,13 +466,34 @@ impl<T> Stack<T> {
     }
 }
 
-impl<T: Clone> Stack<T> {
+impl Stack<bool> {
+    /// Returns a mutable reference to the last element of the stack.
+    ///
+    /// Only conditional flags, which carry no payload, can be changed in place, so this cannot
+    /// make the payload total stale.
+    pub(crate) fn last_mut(&mut self) -> Result<&mut bool, Error> {
+        let len = self.items.len();
+        self.items
+            .last_mut()
+            .ok_or(Error::InvalidStackOperation(Some((0, len))))
+    }
+}
+
+impl<T: StackItem + Clone> Stack<T> {
     /// Returns the last element of the stack as well as the remainder of the stack.
     pub(crate) fn split_last(&self) -> Result<(&T, Stack<T>), Error> {
-        self.0
+        self.items
             .split_last()
-            .ok_or(Error::InvalidStackOperation(Some((0, self.0.len()))))
-            .map(|(last, rem)| (last, Stack(rem.to_vec())))
+            .ok_or(Error::InvalidStackOperation(Some((0, self.items.len()))))
+            .map(|(last, rem)| {
+                (
+                    last,
+                    Stack {
+                        items: rem.to_vec(),
+                        payload_bytes: self.payload_bytes - last.payload_len(),
+                    },
+                )
+            })
     }
 
     /// Copies the element at `i` (from the right) onto the top of the stack.
@@ -442,6 +560,17 @@ impl State {
     pub(crate) fn altstack(&self) -> &Stack<Vec<u8>> {
         &self.altstack
     }
+
+    /// Fails if the primary and alternate stacks together hold more than `limit` payload
+    /// bytes. Runs after every opcode, so it reads the stacks' running totals rather than
+    /// summing their items.
+    pub(crate) fn check_stack_bytes(&self, limit: usize) -> Result<(), Error> {
+        if self.stack.payload_bytes + self.altstack.payload_bytes <= limit {
+            Ok(())
+        } else {
+            Err(Error::StackBytes)
+        }
+    }
 }
 
 /// Are we in an executing branch of the script?
@@ -481,6 +610,14 @@ impl SignatureChecker for CallbackTransactionSignatureChecker<'_> {
     }
 
     fn check_lock_time(&self, lock_time: i64) -> bool {
+        CallbackTransactionSignatureChecker::check_lock_time(self, lock_time)
+    }
+}
+
+impl CallbackTransactionSignatureChecker<'_> {
+    /// Whether `lock_time`, from `CHECKLOCKTIMEVERIFY`, is satisfied by this input: it is the
+    /// same kind of lock time as the transaction's and no later, and the input is not final.
+    pub fn check_lock_time(&self, lock_time: i64) -> bool {
         // There are two kinds of nLockTime: lock-by-blockheight
         // and lock-by-blocktime, distinguished by whether
         // nLockTime < LOCKTIME_THRESHOLD.
@@ -668,5 +805,87 @@ mod tests {
                 expected
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod stack_payload_tests {
+    use alloc::{vec, vec::Vec};
+
+    use super::Stack;
+
+    /// Asserts that the running payload total equals the sum of the items' lengths.
+    fn assert_exact(stack: &Stack<Vec<u8>>) {
+        assert_eq!(
+            stack.payload_bytes,
+            stack.iter().map(Vec::len).sum::<usize>()
+        );
+    }
+
+    /// Every method that adds, removes or replaces an item keeps the total exact.
+    #[test]
+    fn payload_total_tracks_every_change() {
+        let mut stack = Stack::new();
+        for len in [3, 0, 7, 1, 5] {
+            stack.push(vec![0; len]);
+            assert_exact(&stack);
+        }
+        stack.repush(2).unwrap();
+        assert_exact(&stack);
+        stack.move_to_top(4).unwrap();
+        assert_exact(&stack);
+        stack.rinsert(3, vec![0; 11]).unwrap();
+        assert_exact(&stack);
+        stack.rremove(1).unwrap();
+        assert_exact(&stack);
+        stack.unop(|item| Ok(vec![0; item.len() + 2])).unwrap();
+        assert_exact(&stack);
+        stack.binop(|a, b| Ok([a, b].concat())).unwrap();
+        assert_exact(&stack);
+        let (last, rest) = stack.split_last().unwrap();
+        assert_eq!(rest.payload_bytes + last.len(), stack.payload_bytes);
+        assert_exact(&rest);
+        while stack.len() > 0 {
+            stack.pop().unwrap();
+            assert_exact(&stack);
+        }
+        assert_eq!(stack.payload_bytes, 0);
+    }
+}
+
+/// `CallbackTransactionSignatureChecker::check_lock_time` exists without
+/// `signature-validation`, for checkers of other signature schemes, so it is tested without it.
+#[cfg(test)]
+mod lock_time_tests {
+    use super::{CallbackTransactionSignatureChecker, LOCKTIME_THRESHOLD};
+
+    fn checker(lock_time: i64, is_final: bool) -> CallbackTransactionSignatureChecker<'static> {
+        CallbackTransactionSignatureChecker {
+            sighash: &|_, _| None,
+            lock_time,
+            is_final,
+        }
+    }
+
+    #[test]
+    fn a_lock_time_is_satisfied_by_a_later_one_of_the_same_kind() {
+        let height = checker(1_000, false);
+        assert!(height.check_lock_time(0));
+        assert!(height.check_lock_time(1_000));
+        assert!(!height.check_lock_time(1_001));
+        assert!(!height.check_lock_time(LOCKTIME_THRESHOLD));
+
+        let time = checker(LOCKTIME_THRESHOLD + 1_000, false);
+        assert!(time.check_lock_time(LOCKTIME_THRESHOLD));
+        assert!(time.check_lock_time(LOCKTIME_THRESHOLD + 1_000));
+        assert!(!time.check_lock_time(LOCKTIME_THRESHOLD + 1_001));
+        assert!(!time.check_lock_time(1_000));
+    }
+
+    #[test]
+    fn a_final_input_satisfies_no_lock_time() {
+        let height = checker(1_000, true);
+        assert!(!height.check_lock_time(0));
+        assert!(!height.check_lock_time(1_000));
     }
 }
