@@ -119,18 +119,18 @@ fn failed_with(result: &Result<bool, Error>, expected: interpreter::Error) -> bo
 #[test]
 fn the_worked_example() {
     let public_key = hex::decode(
-        "c7dafd90b356690c2fc2e5f89bbe5174172acde077a719deace0852d8a65eec1bbb72d4c40759d07",
+        "c7dafd90b356690c2fc2e5f89bbe5174172acde07a43fca7707acc43382bdc05806b20424cc28f12",
     )
     .unwrap();
     let mut body = push(&public_key);
     body.push(OP_CHECKPQSIG);
     assert_eq!(
         hex::encode(&body),
-        "28c7dafd90b356690c2fc2e5f89bbe5174172acde077a719deace0852d8a65eec1bbb72d4c40759d07ba"
+        "28c7dafd90b356690c2fc2e5f89bbe5174172acde07a43fca7707acc43382bdc05806b20424cc28f12ba"
     );
     assert_eq!(
         hex::encode(script_commitment(&body)),
-        "40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
+        "17dd8d3d7131697cd5ed50ee385fa59086385a1ae1297a4c4f90edd7b0608ac2"
     );
 
     let signature = vec![public_key[0]; SIGNATURE_BYTES];
