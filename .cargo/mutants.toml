@@ -1,0 +1,10 @@
+# Configuration for cargo-mutants (https://mutants.rs), which `.github/workflows/mutants.yml` runs.
+# See AGENTS.md, "Mutation Testing".
+
+# Mutate and test with every feature, so that `descriptor` and the code behind
+# `test-dependencies` are covered.
+all_features = true
+
+# Test data, not logic: a mutant there changes what the tests expect rather than what the
+# crate does.
+exclude_globs = ["zcash_script/src/test_vectors.rs"]

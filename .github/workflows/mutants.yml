@@ -1,0 +1,97 @@
+name: Mutation testing
+
+# cargo-mutants changes the code one small edit at a time and runs the tests on each mutant. A
+# mutant the tests still pass on ("missed") marks behaviour no test pins. See AGENTS.md,
+# "Mutation Testing".
+#
+# - On a pull request, only the code the pull request changes is mutated, and a missed mutant
+#   fails the job.
+# - Weekly, and on demand, every mutant is tested across shards. That run reports what it misses
+#   without failing, since the crate does not yet catch every mutant.
+
+on:
+  pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_MUTANTS_VERSION: "27.1.0"
+
+jobs:
+  in-diff:
+    name: Mutants in the diff
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # cargo-mutants needs a newer Rust than the crate's MSRV, which `rust-toolchain.toml` pins
+      # for building and testing the mutants.
+      - name: Install cargo-mutants
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install cargo-mutants --locked --version "$CARGO_MUTANTS_VERSION"
+      - name: Diff against the base branch
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git diff "$BASE_SHA"...HEAD > pr.diff
+      - name: Mutate the changed code
+        run: cargo mutants --package zcash_script --in-diff pr.diff --in-place
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-in-diff
+          path: mutants.out
+
+  full:
+    name: All mutants, shard ${{ matrix.shard }}
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install cargo-mutants
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable install cargo-mutants --locked --version "$CARGO_MUTANTS_VERSION"
+      - name: Mutate one shard
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          status=0
+          cargo mutants --package zcash_script --in-place --shard "$SHARD/8" || status=$?
+          # cargo-mutants exits with 2 when it misses mutants and 3 when some time out
+          # (https://mutants.rs/exit-codes.html). This run reports those; anything else, such as
+          # a failing baseline, fails the job.
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ] && [ "$status" -ne 3 ]; then
+            exit "$status"
+          fi
+          {
+            echo "### Shard $SHARD of 8"
+            echo "Missed:"
+            echo '```'
+            cat mutants.out/missed.txt
+            echo '```'
+            echo "Timed out:"
+            echo '```'
+            cat mutants.out/timeout.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants.out
