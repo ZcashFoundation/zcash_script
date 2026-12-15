@@ -1,74 +1,58 @@
-//! Deterministic input generation for the tests of laws that hold for every input.
-//!
-//! The crate has no property-testing dependency, so these tests draw their inputs from a fixed
-//! seed: a failure reproduces exactly, and the inputs are the same on every run.
+//! Proptest strategies shared by the tests of laws that hold for every input: items to push, and
+//! the ways a script can push them.
 
 use alloc::{vec, vec::Vec};
 
-/// Marsaglia's xorshift64 generator. Statistically weak, which is fine here: it only has to
-/// reach the cases, not to be unpredictable.
-pub(crate) struct Rng(u64);
+use proptest::{collection::vec as vec_of, prelude::*, sample::select};
 
-impl Rng {
-    /// A generator that starts from `seed`, which must not be 0.
-    pub(crate) fn new(seed: u64) -> Self {
-        assert_ne!(seed, 0, "xorshift never leaves 0");
-        Self(seed)
-    }
+/// The item lengths at which the encoding of a push changes, and the legacy 520-byte limit and
+/// the length just above it.
+const BOUNDARY_LENGTHS: [usize; 8] = [0, 2, 0x4b, 0x4c, 0xff, 0x100, 0x208, 0x209];
 
-    pub(crate) fn next_u64(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
+/// One-byte items: those that `OP_1`, `OP_16` and `OP_1NEGATE` push, and their neighbours,
+/// which only a direct push carries.
+const ONE_BYTE_ITEMS: [u8; 7] = [0x00, 0x01, 0x07, 0x10, 0x11, 0x80, 0x81];
 
-    /// A number below `n`, which must not be 0.
-    pub(crate) fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next_u64() % u64::try_from(n).expect("fits in a u64"))
-            .expect("less than a usize")
-    }
+/// An item to push of at most `max_len` bytes, which must be at least 1, drawn so that the
+/// lengths at which the encoding of a push changes, and the one-byte items that a small-number
+/// opcode pushes, come up often.
+pub(crate) fn arb_item(max_len: usize) -> BoxedStrategy<Vec<u8>> {
+    let boundary_lengths = BOUNDARY_LENGTHS
+        .into_iter()
+        .filter(|len| *len <= max_len)
+        .collect::<Vec<_>>();
+    prop_oneof![
+        1 => select(ONE_BYTE_ITEMS.to_vec()).prop_map(|byte| vec![byte]),
+        1 => select(boundary_lengths).prop_flat_map(|len| vec_of(any::<u8>(), len)),
+        2 => (0..=max_len.min(0x10f)).prop_flat_map(|len| vec_of(any::<u8>(), len)),
+    ]
+    .boxed()
+}
 
-    /// True with probability `numerator / denominator`.
-    pub(crate) fn chance(&mut self, numerator: usize, denominator: usize) -> bool {
-        self.below(denominator) < numerator
-    }
+/// One of the ways a script can push `item`: its shortest encoding with weight `shortest`, and
+/// any of them, minimal or not, with weight `any`.
+pub(crate) fn arb_push_encoding(item: &[u8], shortest: u32, any: u32) -> BoxedStrategy<Vec<u8>> {
+    let encodings = push_encodings(item);
+    prop_oneof![
+        shortest => Just(encodings[0].clone()),
+        any => select(encodings),
+    ]
+    .boxed()
+}
 
-    pub(crate) fn byte(&mut self) -> u8 {
-        self.next_u64().to_le_bytes()[0]
-    }
-
-    pub(crate) fn bytes(&mut self, len: usize) -> Vec<u8> {
-        (0..len).map(|_| self.byte()).collect()
-    }
-
-    /// One of `items`.
-    pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.below(items.len())]
-    }
-
-    /// An item to push of at most `max_len` bytes, drawn so that the lengths at which the
-    /// encoding of a push changes, and the one-byte items that a small-number opcode pushes,
-    /// come up often.
-    pub(crate) fn item(&mut self, max_len: usize) -> Vec<u8> {
-        let len = match self.below(4) {
-            0 => 1,
-            1 => *self.pick(&[0, 2, 0x4b, 0x4c, 0xff, 0x100, 0x208, 0x209]),
-            _ => self.below(0x110),
-        }
-        .min(max_len);
-        if len == 1 && self.chance(3, 4) {
-            vec![*self.pick(&[0x00, 0x01, 0x07, 0x10, 0x11, 0x80, 0x81])]
-        } else {
-            self.bytes(len)
-        }
-    }
-
-    /// One of the ways a script can push `item`, chosen uniformly, and so minimal or not.
-    pub(crate) fn push_encoding(&mut self, item: &[u8]) -> Vec<u8> {
-        let encodings = push_encodings(item);
-        self.pick(&encodings).clone()
-    }
+/// An item drawn from `items`, and one of the ways to push it, weighted as for
+/// [`arb_push_encoding`].
+pub(crate) fn arb_pushed(
+    items: BoxedStrategy<Vec<u8>>,
+    shortest: u32,
+    any: u32,
+) -> BoxedStrategy<(Vec<u8>, Vec<u8>)> {
+    items
+        .prop_flat_map(move |item| {
+            let encoding = arb_push_encoding(&item, shortest, any);
+            (Just(item), encoding)
+        })
+        .boxed()
 }
 
 /// Every way a script can push `item`: the small-number opcodes `OP_0`, `OP_1NEGATE`, and
