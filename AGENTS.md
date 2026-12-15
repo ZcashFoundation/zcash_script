@@ -130,7 +130,9 @@ cargo +nightly fuzz run --sanitizer none eval -- -max_len=20000 -max_total_time=
 ```
 
 Dependency checks (`.github/workflows/dependencies.yml`) run `cargo deny check bans` and
-`cargo deny check sources` with no features, `--all-features`, and `--no-default-features`.
+`cargo deny check sources` with no features, `--all-features`, and `--no-default-features`,
+configured by `deny.toml`. A new duplicate crate version fails them; record an unavoidable one in
+`deny.toml`'s `skip` list with its reason.
 
 Known issue on `master`: `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps` fails with "this URL is
 not a hyperlink" at `zcash_script/src/opcode/push_value.rs:354`. CI does not run it. Do not add
