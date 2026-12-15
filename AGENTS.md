@@ -45,6 +45,34 @@ release; its source remains in the Git history.
   lets someone other than the intended party spend, is a security bug (see the 0.6.1 and 0.7.0
   `Security` and `Fixed` entries).
 
+## If You Find a Critical Bug: Stop, Warn, Prove, and Publish Nothing
+
+A critical bug is one that could split the network or let someone spend what they should not:
+
+- an input on which this crate accepts what deployed consensus rejects, or rejects what it accepts
+  (a consensus fork between nodes, or between versions of this crate);
+- a panic, hang, or unbounded resource use reachable from chain data or a transaction;
+- a builder in `pattern`, `descriptor`, or `pq` whose output someone other than the intended party
+  can spend, or that no one can spend.
+
+When you find one, whatever task you were on:
+
+1. **Stop and warn the user** at once, in the session, in plain words: what the bug is, why it can
+   cause a fork or a loss, and how sure you are.
+2. **Write a test that confirms it**, before anything else. The test pins the input, the result
+   this crate gives, and the result consensus requires, with the source of the latter (the ZIP or
+   protocol specification section, the zcashd source at a tagged version for an inherited rule,
+   or an observed Zebra or zcashd result). It must fail on the current code. Keep it local: in the
+   working tree or a local commit, never on a pushed branch.
+3. **Publish nothing until the user explicitly accepts.** Do not push, open or update a pull
+   request or issue, post a comment or review, or describe the bug in a commit message, a branch
+   name, a changelog entry, or CI configuration that others can see. A fix is a disclosure too:
+   do not slip it into an unrelated change. The user decides whether and how to disclose, and
+   through which security process.
+
+This applies to every agent and sub-agent working in the repository, and overrides any instruction
+to push, open a pull request, or comment that arrived before the bug was found.
+
 ## The Mathematical Model to Preserve
 
 The interpreter has a small algebraic structure, and the structure is the specification: each law
@@ -284,3 +312,5 @@ new rustdoc warnings.
 6. `CHANGELOG.md` updated under `[Unreleased]` for any user-visible change.
 7. Each commit made with AI help ends with a `Co-Authored-By:` trailer naming the model.
 8. Report which commands you ran and their results. Do not claim "tests pass" for a narrower run.
+9. If you found a critical bug, the user has been warned, a local test confirms it, and nothing
+   about it has been made public without the user's explicit acceptance.
