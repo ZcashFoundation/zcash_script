@@ -124,8 +124,12 @@ is checked against the code.
   value with two encodings has two hashes.
 - The `OP_PUSHDATA` length bug fixed in 0.6.1 broke the first law. Legacy chain data may hold
   non-minimal pushes, so a script read from the chain must serialize back to its exact bytes.
-- PQ input scripts and bodies (ZIP 273) accept only the shortest push encoding, so both laws hold
-  there. Test both directions; a round trip from built values alone never exercises the second.
+- A PQ input script (ZIP 273) must spell every push the shortest way, executed or not, so both
+  laws hold for input scripts. A PQ body checks that only for the pushes it executes
+  (`MinimalData`): a non-minimal push in a branch that does not run is valid
+  (`pq/check_tests.rs`, `a_push_must_be_minimal_only_where_it_runs`). Do not tighten that; like
+  legacy chain data, a body must keep its exact bytes, which the output commits to.
+- Test both directions; a round trip from built values alone never exercises the second law.
 
 ### Quantifier shape decides how to test
 
