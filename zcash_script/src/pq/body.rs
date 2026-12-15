@@ -326,10 +326,14 @@ mod tests {
     use crate::{
         interpreter::NullSignatureChecker,
         pq::{
-            eval_script, script_commitment, InputScript, SignatureChecker, SpendingInput,
-            MAX_BODY_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
+            check_tests, eval_script, script_commitment, InputScript, SignatureChecker,
+            SpendingInput, MAX_BODY_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
         },
+        test_gen::Rng,
     };
+
+    /// The number of bodies each generated test draws.
+    const CASES: usize = 20_000;
 
     const OP_NUMEQUAL: u8 = 0x9c;
 
@@ -750,5 +754,168 @@ mod tests {
             })
             .collect();
         assert_eq!(spend(arguments, body), Ok(true));
+    }
+
+    /// A push of `item`, the shortest way with probability `numerator / denominator`, and
+    /// otherwise with an opcode drawn from all those that can carry it.
+    fn mostly_canonical(
+        rng: &mut Rng,
+        item: &[u8],
+        numerator: usize,
+        denominator: usize,
+    ) -> Vec<u8> {
+        if rng.chance(numerator, denominator) {
+            check_tests::push(item)
+        } else {
+            rng.push_encoding(item)
+        }
+    }
+
+    /// `parse_single_key_body` accepts exactly the bodies that `single_key_body` builds for a
+    /// scheme, and rebuilding from what it reads gives back its input:
+    /// `parse_single_key_body(b, s) == Some(k)` implies `single_key_body(&k, s) == Ok(b)`.
+    /// Drawn bodies vary the key, its push encoding, the checking opcode, what follows, and
+    /// whether the scheme's key size matches the key; every body of up to two bytes is checked
+    /// too, for 1-byte keys.
+    #[test]
+    fn single_key_parsing_accepts_only_what_the_builder_builds() {
+        fn check(body: &[u8], scheme: SchemeSizes) -> Option<Vec<u8>> {
+            let key = parse_single_key_body(body, scheme);
+            if let Some(key) = &key {
+                assert_eq!(
+                    single_key_body(key, scheme).map(|body| body.0).as_deref(),
+                    Ok(body)
+                );
+            }
+            key
+        }
+
+        let mut short = 0;
+        check(&[], sizes(1));
+        for first in 0..=u8::MAX {
+            short += usize::from(check(&[first], sizes(1)).is_some());
+            for second in 0..=u8::MAX {
+                short += usize::from(check(&[first, second], sizes(1)).is_some());
+            }
+        }
+
+        let mut rng = Rng::new(0x5eed_0006);
+        let mut accepted = 0;
+        for _ in 0..CASES {
+            let key = rng.item(MAX_KEY_BYTES + 1);
+            let mut body = mostly_canonical(&mut rng, &key, 1, 2);
+            body.push(if rng.chance(3, 4) {
+                OP_CHECKPQSIG
+            } else {
+                *rng.pick(&[OP_CHECKPQSIGVERIFY, OP_CHECKPQSIGADD, 0xac, 0x51])
+            });
+            if rng.chance(1, 8) {
+                body.push(*rng.pick(&[0x00, 0x51, 0x75, OP_CHECKPQSIG]));
+            }
+            // Mostly the key's own size, and sometimes another, which both sides must refuse.
+            let scheme = sizes(key.len() + usize::from(rng.chance(1, 8)));
+            let expected = single_key_body(&key, scheme)
+                .ok()
+                .filter(|built| built.0 == body)
+                .map(|_| key);
+            let parsed = check(&body, scheme);
+            accepted += usize::from(parsed.is_some());
+            assert_eq!(parsed, expected, "{body:x?}");
+        }
+        // The one-byte keys that `OP_1NEGATE` and `OP_1` to `OP_16` push.
+        assert_eq!(short, 17);
+        assert!(
+            (CASES / 10..CASES * 9 / 10).contains(&accepted),
+            "{accepted} drawn bodies parsed"
+        );
+    }
+
+    /// `parse_threshold_body` accepts exactly the bodies that `threshold_body` builds for a
+    /// scheme, and rebuilding from what it reads gives back its input:
+    /// `parse_threshold_body(b, s) == Some(t)` implies `t.to_body() == b`. Drawn bodies follow
+    /// the template, so that many are valid, and vary the number of keys, each key and its
+    /// push encoding, each checking opcode, the threshold, its number encoding and its push
+    /// encoding, the final opcode, what follows, and keys of another size than the scheme's.
+    #[test]
+    fn threshold_parsing_accepts_only_what_the_builder_builds() {
+        let mut rng = Rng::new(0x5eed_0007);
+        let mut accepted = 0;
+        for _ in 0..CASES {
+            let count = if rng.chance(1, 16) {
+                *rng.pick(&[0, 1, MAX_KEYS, MAX_KEYS + 1])
+            } else {
+                2 + rng.below(21)
+            };
+            // One key size per body, the scheme's, and now and then a key of another size.
+            let key_len = if rng.chance(1, 2) {
+                BONSAI_KEY_BYTES
+            } else {
+                1 + rng.below(BONSAI_KEY_BYTES)
+            };
+            let scheme = sizes(key_len);
+            let keys = (0..count)
+                .map(|_| {
+                    if rng.chance(1, 64) {
+                        rng.item(BONSAI_KEY_BYTES)
+                    } else {
+                        rng.bytes(key_len)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mut body = Vec::new();
+            for (index, key) in keys.iter().enumerate() {
+                body.extend(mostly_canonical(&mut rng, key, 31, 32));
+                let check = if index == 0 {
+                    OP_CHECKPQSIG
+                } else {
+                    OP_CHECKPQSIGADD
+                };
+                body.push(if rng.chance(63, 64) {
+                    check
+                } else {
+                    *rng.pick(&[OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY, OP_CHECKPQSIGADD, 0xac])
+                });
+            }
+            let threshold: i64 = if rng.chance(1, 16) {
+                *rng.pick(&[-1, 255, 256])
+            } else {
+                rng.below(23).try_into().expect("small")
+            };
+            let mut number = num::serialize(threshold);
+            if rng.chance(1, 16) {
+                // The same number with a redundant sign byte, which is not minimal.
+                number.push(0x00);
+            }
+            body.extend(mostly_canonical(&mut rng, &number, 7, 8));
+            body.push(if rng.chance(15, 16) {
+                OP_NUMEQUAL
+            } else {
+                *rng.pick(&[0x9d, 0x87, OP_CHECKPQSIG])
+            });
+            if rng.chance(1, 32) {
+                body.push(*rng.pick(&[0x00, 0x51, 0x75]));
+            }
+
+            let expected = u8::try_from(threshold).ok().and_then(|threshold| {
+                threshold_body(threshold, &refs(&keys), scheme)
+                    .ok()
+                    .filter(|built| built.0 == body)
+                    .map(|_| ThresholdBody {
+                        threshold,
+                        public_keys: keys.clone(),
+                        sizes: scheme,
+                    })
+            });
+            let parsed = parse_threshold_body(&body, scheme);
+            if let Some(parsed) = &parsed {
+                accepted += 1;
+                assert_eq!(parsed.to_body().0, body);
+            }
+            assert_eq!(parsed, expected, "{body:x?}");
+        }
+        assert!(
+            (CASES / 10..CASES * 9 / 10).contains(&accepted),
+            "{accepted} drawn bodies parsed"
+        );
     }
 }

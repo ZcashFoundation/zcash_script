@@ -251,7 +251,27 @@ mod tests {
     use crate::{
         interpreter::NullSignatureChecker,
         pq::{check_tests, eval_script, script_commitment, SchemeSizes},
+        test_gen::Rng,
     };
+
+    /// The number of inputs each generated test draws.
+    const CASES: usize = 20_000;
+
+    /// An item to push, now and then one long enough that only `OP_PUSHDATA2` or
+    /// `OP_PUSHDATA4` can carry it, or too long for a push.
+    fn any_item(rng: &mut Rng) -> Vec<u8> {
+        if rng.chance(1, 64) {
+            let len = *rng.pick(&[
+                MAX_ARGUMENT_BYTES,
+                Push::MAX_SIZE,
+                Push::MAX_SIZE + 1,
+                0x10000,
+            ]);
+            rng.bytes(len)
+        } else {
+            rng.item(usize::MAX)
+        }
+    }
 
     /// Items at each boundary of the encodings, with the prefix each is pushed with.
     fn boundary_items() -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -421,5 +441,122 @@ mod tests {
         Push(drop_then_true().0).write_to(&mut bytes);
         assert!(SpendingInput::scan(&bytes).is_ok());
         assert_eq!(InputScript::parse(&bytes), Err(Error::PushSize));
+    }
+
+    /// `Push::decode` accepts exactly the shortest encoding of each item, and encoding what
+    /// it decodes gives back the bytes it read: `decode(b) == Ok((p, rest))` implies
+    /// `encode(p) ++ rest == b`. Each item is pushed with an opcode drawn from all those that
+    /// can carry it, so most encodings are not minimal. Every input of up to two bytes is
+    /// checked too.
+    #[test]
+    fn push_decoding_accepts_only_canonical_encodings() {
+        fn check(bytes: &[u8]) -> bool {
+            match Push::decode(bytes, Push::MAX_SIZE) {
+                Ok((push, rest)) => {
+                    let mut encoded = Vec::new();
+                    push.write_to(&mut encoded);
+                    assert_eq!(push.encoded_len(), encoded.len(), "{bytes:x?}");
+                    encoded.extend_from_slice(rest);
+                    assert_eq!(encoded, bytes);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        let mut short = 0;
+        check(&[]);
+        for first in 0..=u8::MAX {
+            short += usize::from(check(&[first]));
+            for second in 0..=u8::MAX {
+                short += usize::from(check(&[first, second]));
+            }
+        }
+
+        let mut rng = Rng::new(0x5eed_0004);
+        let mut accepted = 0;
+        for _ in 0..CASES {
+            let item = any_item(&mut rng);
+            let encoding = rng.push_encoding(&item);
+            let rest = match rng.below(3) {
+                0 => Vec::new(),
+                1 => {
+                    let len = rng.below(3);
+                    rng.bytes(len)
+                }
+                _ => check_tests::push(&rng.item(0x50)),
+            };
+            let bytes = [&encoding[..], &rest].concat();
+            let canonical = encoding == check_tests::push(&item);
+            let decoded = check(&bytes);
+            assert_eq!(
+                decoded,
+                canonical && item.len() <= Push::MAX_SIZE,
+                "{} bytes encoded as {:x?}",
+                item.len(),
+                &encoding[..encoding.len().min(5)]
+            );
+            accepted += usize::from(decoded);
+        }
+        // Both sides of the decoder must be reached often.
+        assert!(short > 1_000, "{short} short inputs decoded");
+        assert!(
+            (CASES / 10..CASES * 9 / 10).contains(&accepted),
+            "{accepted} drawn inputs decoded"
+        );
+    }
+
+    /// `InputScript::parse` accepts an input script exactly when each push is the shortest,
+    /// and serializing what it parses gives back its input: `parse(b) == Ok(s)` implies
+    /// `s.to_bytes() == b`.
+    #[test]
+    fn input_script_parsing_accepts_only_canonical_encodings() {
+        let mut rng = Rng::new(0x5eed_0005);
+        let mut accepted = 0;
+        for _ in 0..CASES {
+            let items = (0..=rng.below(5))
+                .map(|_| rng.item(usize::MAX))
+                .collect::<Vec<_>>();
+            let mut canonical = true;
+            let mut bytes = Vec::new();
+            for item in &items {
+                let encoding = if rng.chance(7, 8) {
+                    check_tests::push(item)
+                } else {
+                    rng.push_encoding(item)
+                };
+                canonical &= encoding == check_tests::push(item);
+                bytes.extend_from_slice(&encoding);
+            }
+            // Now and then a byte that is not a push, or a push cut short.
+            if rng.chance(1, 16) {
+                canonical = false;
+                if rng.chance(1, 2) {
+                    bytes.push(*rng.pick(&[0x50, 0x61, 0x75, 0xba]));
+                } else {
+                    bytes.push(*rng.pick(&[0x01, 0x4b, 0x4c, 0x4d, 0x4e]));
+                }
+            }
+            match InputScript::parse(&bytes) {
+                Ok(script) => {
+                    accepted += 1;
+                    assert!(canonical, "{bytes:x?}");
+                    assert_eq!(script.to_bytes(), bytes);
+                    assert_eq!(script.encoded_len(), bytes.len());
+                    let (body, arguments) = items.split_last().expect("at least one push");
+                    assert_eq!(script.body(), &body[..]);
+                    assert!(script
+                        .arguments()
+                        .iter()
+                        .map(Push::value)
+                        .eq(arguments.iter().map(Vec::as_slice)));
+                }
+                Err(_) => assert!(!canonical, "{bytes:x?}"),
+            }
+        }
+        assert!(
+            (CASES / 4..CASES * 9 / 10).contains(&accepted),
+            "{accepted} drawn inputs parsed"
+        );
     }
 }
