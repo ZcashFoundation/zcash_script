@@ -520,3 +520,183 @@ impl core::fmt::Display for Raw {
         write!(f, "{}", self.to_asm(true))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::Component;
+    use crate::{
+        opcode::{PossiblyBad, PushValue},
+        test_gen::Rng,
+        Opcode,
+    };
+
+    /// The number of scripts each generated test draws.
+    const CASES: usize = 20_000;
+
+    /// An encoding of one opcode whose leading byte is `byte`. A push opcode that gives a length
+    /// gets an item of a drawn length, so its encoding is minimal or not by chance; a length of
+    /// up to 520 bytes keeps the push valid.
+    fn opcode_bytes(rng: &mut Rng, byte: u8) -> Vec<u8> {
+        let item = match byte {
+            0x01..=0x4b => rng.bytes(byte.into()),
+            0x4c => rng.item(0xff),
+            0x4d | 0x4e => rng.item(0x208),
+            _ => Vec::new(),
+        };
+        let len = u32::try_from(item.len())
+            .expect("at most 520 bytes")
+            .to_le_bytes();
+        let prefix: &[u8] = match byte {
+            0x4c => &len[..1],
+            0x4d => &len[..2],
+            0x4e => &len[..],
+            _ => &[],
+        };
+        [&[byte][..], prefix, &item].concat()
+    }
+
+    /// The encoding of a drawn opcode: any byte, disabled opcodes included.
+    fn any_opcode_bytes(rng: &mut Rng) -> Vec<u8> {
+        let byte = rng.byte();
+        opcode_bytes(rng, byte)
+    }
+
+    /// A drawn opcode that parses. Disabled opcodes do not, so they are drawn again.
+    fn any_opcode(rng: &mut Rng) -> PossiblyBad {
+        loop {
+            let bytes = any_opcode_bytes(rng);
+            if let (Ok(op), []) = PossiblyBad::parse(&bytes) {
+                return op;
+            }
+        }
+    }
+
+    /// A script of up to eight opcodes. Two thirds of the scripts hold only `Opcode`s, and half
+    /// of those only pushes, so that each refinement succeeds often.
+    fn any_component(rng: &mut Rng) -> Component<PossiblyBad> {
+        let kind = rng.below(3);
+        let len = rng.below(9);
+        let mut ops = Vec::with_capacity(len);
+        while ops.len() < len {
+            let op = any_opcode(rng);
+            let keep = matches!(
+                (&op, kind),
+                (_, 0) | (PossiblyBad::Good(_), 1) | (PossiblyBad::Good(Opcode::PushValue(_)), _)
+            );
+            if keep {
+                ops.push(op);
+            }
+        }
+        Component(ops)
+    }
+
+    /// The `Opcode`s of `script`, read off without `refine`.
+    fn opcodes(script: &Component<PossiblyBad>) -> Component<Opcode> {
+        Component(
+            script
+                .0
+                .iter()
+                .filter_map(|op| match op {
+                    PossiblyBad::Good(op) => Some(op.clone()),
+                    PossiblyBad::Bad(_) => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// The pushes of `script`, read off without `refine`.
+    fn pushes(script: &Component<Opcode>) -> Component<PushValue> {
+        Component(
+            script
+                .0
+                .iter()
+                .filter_map(|op| match op {
+                    Opcode::PushValue(push) => Some(push.clone()),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+
+    /// `weaken` is a section of `refine`: weakening a script to a looser opcode type and
+    /// refining it back gives the original, for every step and composite of steps along
+    /// `PushValue` -> `Opcode` -> `PossiblyBad`.
+    #[test]
+    fn refine_after_weaken_is_the_identity() {
+        let mut rng = Rng::new(0x5eed_0001);
+        for _ in 0..CASES {
+            let script = any_component(&mut rng);
+            let opcodes = opcodes(&script);
+            let pushes = pushes(&opcodes);
+
+            assert_eq!(
+                pushes.weaken::<Opcode>().refine::<PushValue>(),
+                Ok(pushes.clone())
+            );
+            assert_eq!(
+                pushes.weaken::<PossiblyBad>().refine::<PushValue>(),
+                Ok(pushes.clone())
+            );
+            assert_eq!(
+                pushes
+                    .weaken::<Opcode>()
+                    .weaken::<PossiblyBad>()
+                    .refine::<PushValue>(),
+                Ok(pushes.clone())
+            );
+            assert_eq!(
+                opcodes.weaken::<PossiblyBad>().refine::<Opcode>(),
+                Ok(opcodes.clone())
+            );
+            assert_eq!(script.refine::<PossiblyBad>(), Ok(script.clone()));
+        }
+    }
+
+    /// The converse: `refine` succeeds exactly when every opcode is of the stricter type, and
+    /// then weakening its result gives back its input. With the law above, the stricter type
+    /// is exactly the image of `weaken`.
+    #[test]
+    fn weaken_after_refine_is_the_identity() {
+        let mut rng = Rng::new(0x5eed_0002);
+        let mut refined = [0; 3];
+        for _ in 0..CASES {
+            let script = any_component(&mut rng);
+            let all_good = script.0.iter().all(|op| matches!(op, PossiblyBad::Good(_)));
+            let all_pushes = script
+                .0
+                .iter()
+                .all(|op| matches!(op, PossiblyBad::Good(Opcode::PushValue(_))));
+
+            match script.refine::<Opcode>() {
+                Ok(opcodes) => {
+                    refined[0] += 1;
+                    assert!(all_good, "{script:?}");
+                    assert_eq!(opcodes.weaken::<PossiblyBad>(), script);
+                    match opcodes.refine::<PushValue>() {
+                        Ok(pushes) => {
+                            refined[1] += 1;
+                            assert!(all_pushes, "{script:?}");
+                            assert_eq!(pushes.weaken::<Opcode>(), opcodes);
+                        }
+                        Err(_) => assert!(!all_pushes, "{script:?}"),
+                    }
+                }
+                Err(_) => assert!(!all_good, "{script:?}"),
+            }
+            match script.refine::<PushValue>() {
+                Ok(pushes) => {
+                    refined[2] += 1;
+                    assert!(all_pushes, "{script:?}");
+                    assert_eq!(pushes.weaken::<PossiblyBad>(), script);
+                }
+                Err(_) => assert!(!all_pushes, "{script:?}"),
+            }
+        }
+        // Each refinement succeeds and fails often enough for both branches to be tested.
+        for count in refined {
+            assert!((CASES / 4..CASES * 9 / 10).contains(&count), "{refined:?}");
+        }
+    }
+}

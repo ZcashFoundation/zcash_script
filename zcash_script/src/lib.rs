@@ -29,6 +29,9 @@ pub mod solver;
 #[cfg(feature = "descriptor")]
 pub mod descriptor;
 
+#[cfg(test)]
+mod test_gen;
+
 #[cfg(any(test, feature = "test-dependencies"))]
 pub mod test_vectors;
 
