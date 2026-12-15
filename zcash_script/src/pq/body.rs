@@ -661,6 +661,57 @@ mod tests {
         }
     }
 
+    /// The interpreter error a spend of `body` with `arguments` fails with, under Bonsai's sizes.
+    fn bonsai_spend_error(
+        arguments: Vec<Vec<u8>>,
+        body: &script::Code,
+    ) -> Option<interpreter::Error> {
+        let commitment = script_commitment(&body.0);
+        let input = InputScript::new(arguments, body.clone())
+            .unwrap()
+            .to_bytes();
+        match eval_script(
+            &SpendingInput::scan(&input).unwrap(),
+            &commitment,
+            bonsai(),
+            &AcceptAll,
+        ) {
+            Err(Error::Script(script::Error::Interpreter(_, error))) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Why the builders refuse a key of another size than the scheme's: a body holding one
+    /// can never be spent. Every check is given a key of exactly `PublicKeyBytes`, so a spend
+    /// fails with `PubKeyType` whether its signature is empty or of full size. Before the
+    /// builders took the scheme's sizes, they built such bodies (found by the audit of
+    /// ZcashFoundation/zcash_script#331).
+    #[test]
+    fn bodies_with_keys_of_another_size_cannot_be_spent() {
+        let signature = vec![9; MAX_ARGUMENT_BYTES];
+        for len in [BONSAI_KEY_BYTES - 1, BONSAI_KEY_BYTES + 1, 33] {
+            // Built for a scheme with `len`-byte keys, then spent under Bonsai's.
+            let body = single_key_body(&vec![7; len], sizes(len)).unwrap();
+            for argument in [vec![], signature.clone()] {
+                assert_eq!(
+                    bonsai_spend_error(vec![argument], &body),
+                    Some(interpreter::Error::PubKeyType),
+                    "{len}-byte key"
+                );
+            }
+            let keys = keys(2, len);
+            let body = threshold_body(1, &keys, sizes(len)).unwrap();
+            assert_eq!(
+                bonsai_spend_error(vec![vec![], signature.clone()], &body),
+                Some(interpreter::Error::PubKeyType),
+                "{len}-byte keys"
+            );
+            // And the builders refuse them under Bonsai's sizes.
+            assert!(single_key_body(&vec![7; len], bonsai()).is_err());
+            assert!(threshold_body(1, &keys, bonsai()).is_err());
+        }
+    }
+
     /// What ZIP 273 asks of a wallet: every body the builders accept can be spent. A spend of
     /// the largest threshold, with every signature at its full size, fits every input limit.
     #[test]
