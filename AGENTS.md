@@ -175,6 +175,22 @@ new rustdoc warnings.
 - Do not add dependencies without asking the maintainers; the dependency list is deliberately
   small, and some versions must match Zebra and the ECC crates (see the notes in `Cargo.toml`).
 
+### AI Disclosure
+
+- If AI tools helped prepare a commit, its message MUST end with a `Co-Authored-By:` trailer
+  naming the AI system and model, for example:
+
+  ```
+  Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+  ```
+
+- The same applies to an issue, a pull request, or a review comment prepared with AI help: say so
+  in it, naming the system and model.
+- The contributor is the sole responsible author. "The AI generated it" is not an answer in
+  review.
+- Never put a link to an AI session or transcript in a commit, issue, or pull request. A transcript
+  can hold file contents, paths, and unreleased findings, and git history cannot be retracted.
+
 ## Before You Call a Change Done
 
 1. `cargo fmt --all -- --check`
@@ -184,4 +200,5 @@ new rustdoc warnings.
 5. For changes to evaluation or parsing: a short fuzz run, and a statement of why the change
    keeps parity with zcashd, or which ZIP rule it implements.
 6. `CHANGELOG.md` updated under `[Unreleased]` for any user-visible change.
-7. Report which commands you ran and their results. Do not claim "tests pass" for a narrower run.
+7. Each commit made with AI help ends with a `Co-Authored-By:` trailer naming the model.
+8. Report which commands you ran and their results. Do not claim "tests pass" for a narrower run.
