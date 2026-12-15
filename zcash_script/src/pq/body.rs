@@ -96,22 +96,22 @@ pub enum BodyError {
     Body(Error),
 }
 
-/// What [`parse_threshold_body`] reads from a threshold body.
+/// What [`parse_threshold_body`] reads from a threshold body, with the keys borrowed from it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThresholdBody {
+pub struct ThresholdBody<'a> {
     threshold: u8,
-    public_keys: Vec<Vec<u8>>,
+    public_keys: Vec<&'a [u8]>,
     sizes: SchemeSizes,
 }
 
-impl ThresholdBody {
+impl<'a> ThresholdBody<'a> {
     /// How many of the keys must sign.
     pub fn threshold(&self) -> u8 {
         self.threshold
     }
 
     /// The keys, in the order the body checks them.
-    pub fn public_keys(&self) -> &[Vec<u8>] {
+    pub fn public_keys(&self) -> &[&'a [u8]] {
         &self.public_keys
     }
 
@@ -355,8 +355,11 @@ fn confirmed<T>(
     }
 }
 
-/// The key that a single-key body checks, if `body` is exactly what [`single_key_body`]
-/// builds for it under the scheme with `sizes`.
+/// The key that a single-key body checks, borrowed from it, if `body` is exactly what
+/// [`single_key_body`] builds for it under the scheme with `sizes`.
+///
+/// A key of one byte that `OP_1NEGATE` or `OP_1` through `OP_16` pushes is not in `body`, and
+/// is borrowed from a static table instead.
 ///
 /// # Errors
 ///
@@ -365,10 +368,10 @@ fn confirmed<T>(
 ///   by `OP_CHECKPQSIG`.
 /// - [`BodyParseError::Refused`] with the error of [`single_key_body`] for the key `body`
 ///   pushes, if it refuses it.
-pub fn parse_single_key_body(body: &[u8], sizes: SchemeSizes) -> Result<Vec<u8>, BodyParseError> {
+pub fn parse_single_key_body(body: &[u8], sizes: SchemeSizes) -> Result<&[u8], BodyParseError> {
     match checked_tokens(body)?[..] {
         [Token::Push(key), Token::Op(check)] if check == CheckOpcode::Sig.byte() => {
-            confirmed(body, single_key_body(key, sizes), key.to_vec())
+            confirmed(body, single_key_body(key, sizes), key)
         }
         _ => Err(BodyParseError::NotTemplate),
     }
@@ -377,7 +380,8 @@ pub fn parse_single_key_body(body: &[u8], sizes: SchemeSizes) -> Result<Vec<u8>,
 /// The threshold and keys of a threshold body, if `body` is exactly what [`threshold_body`]
 /// builds for them under the scheme with `sizes`.
 ///
-/// The keys come back in the order the body checks them, and may be unsorted or repeated, as
+/// The keys are borrowed as [`parse_single_key_body`] borrows its key. They come back in the
+/// order the body checks them, and may be unsorted or repeated, as
 /// consensus allows. A caller that needs a ZIP 48 Revision 1 threshold body checks that they
 /// are pairwise distinct and sorted.
 ///
@@ -393,7 +397,7 @@ pub fn parse_single_key_body(body: &[u8], sizes: SchemeSizes) -> Result<Vec<u8>,
 pub fn parse_threshold_body(
     body: &[u8],
     sizes: SchemeSizes,
-) -> Result<ThresholdBody, BodyParseError> {
+) -> Result<ThresholdBody<'_>, BodyParseError> {
     let tokens = checked_tokens(body)?;
     match &tokens[..] {
         [Token::Push(first), Token::Op(sig), rest @ .., Token::Push(threshold), Token::Op(numequal)]
@@ -420,7 +424,7 @@ pub fn parse_threshold_body(
                 built,
                 ThresholdBody {
                     threshold,
-                    public_keys: public_keys.into_iter().map(<[u8]>::to_vec).collect(),
+                    public_keys,
                     sizes,
                 },
             )
@@ -472,7 +476,7 @@ mod tests {
         expected.extend_from_slice(&key);
         expected.push(OP_CHECKPQSIG);
         assert_eq!(body.0, expected);
-        assert_eq!(parse_single_key_body(&body.0, bonsai()), Ok(key.to_vec()));
+        assert_eq!(parse_single_key_body(&body.0, bonsai()), Ok(&key[..]));
         assert_eq!(
             parse_threshold_body(&body.0, bonsai()),
             Err(BodyParseError::NotTemplate)
@@ -480,13 +484,13 @@ mod tests {
         for len in [1, 0x4c, MAX_KEY_BYTES] {
             let key = vec![7; len];
             let body = single_key_body(&key, sizes(len)).unwrap();
-            assert_eq!(parse_single_key_body(&body.0, sizes(len)), Ok(key.to_vec()));
+            assert_eq!(parse_single_key_body(&body.0, sizes(len)), Ok(&key[..]));
         }
         // Keys that a small-number opcode or a one-byte push carries.
         for key in [vec![5], vec![0x81], vec![0]] {
             let body = single_key_body(&key, sizes(1)).unwrap();
             assert_eq!(body.0.len(), if key == [0] { 3 } else { 2 });
-            assert_eq!(parse_single_key_body(&body.0, sizes(1)), Ok(key));
+            assert_eq!(parse_single_key_body(&body.0, sizes(1)), Ok(&key[..]));
         }
         // A body cannot push an empty key or one of more than 520 bytes, whatever the scheme.
         for len in [0, MAX_KEY_BYTES + 1] {
@@ -498,6 +502,21 @@ mod tests {
                     expected: len
                 })
             );
+        }
+    }
+
+    /// The parsers hand back keys inside the body, not copies.
+    #[test]
+    fn parsed_keys_are_borrowed_from_the_body() {
+        let keys = keys(2, BONSAI_KEY_BYTES);
+        let single = single_key_body(&keys[0], bonsai()).unwrap().0;
+        let key = parse_single_key_body(&single, bonsai()).unwrap();
+        assert_eq!(key.as_ptr(), single[1..].as_ptr());
+        let threshold = threshold_body(1, &keys, bonsai()).unwrap().0;
+        let parsed = parse_threshold_body(&threshold, bonsai()).unwrap();
+        let exp_offsets = [1, BONSAI_KEY_BYTES + 3];
+        for (key, exp_offset) in parsed.public_keys().iter().zip(exp_offsets) {
+            assert_eq!(key.as_ptr(), threshold[exp_offset..].as_ptr());
         }
     }
 
@@ -795,7 +814,9 @@ mod tests {
     #[test]
     fn threshold_parsing_applies_the_builder_limits() {
         let many = keys(21, 2);
-        let parse = |body: &[u8], key_len| parse_threshold_body(body, sizes(key_len));
+        fn parse(body: &[u8], key_len: usize) -> Result<ThresholdBody<'_>, BodyParseError> {
+            parse_threshold_body(body, sizes(key_len))
+        }
         let refused = |error| Err(BodyParseError::Refused(error));
         assert!(parse(&raw_threshold_body(&many, &[0x01, 20]), 2).is_ok());
         assert_eq!(
