@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `opcode::PushValue`, with its shortest encoding and a decoder.
 - `pq::InputScript`, an owned PQ input script built from its arguments and body, and
   `pq::InputScriptError`.
+- `pq::single_key_body` and `pq::threshold_body`, which build the single-key body of ZIP 273 and a
+  threshold body from keys given as bytes, and `pq::parse_single_key_body` and
+  `pq::parse_threshold_body`, which read them back. A threshold body is ZIP 48 Revision 1's only when
+  its keys are distinct and sorted, which these leave to the caller. Also `pq::BodyError` and
+  `pq::ThresholdBody`.
 
 ## [0.7.0] - 2026-12-14
 

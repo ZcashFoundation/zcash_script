@@ -120,8 +120,13 @@ use crate::{
     script, signature, Opcode,
 };
 
+mod body;
 mod push;
 
+pub use body::{
+    parse_single_key_body, parse_threshold_body, single_key_body, threshold_body, BodyError,
+    ThresholdBody,
+};
 pub use push::{InputScript, InputScriptError, Push};
 
 /// `OP_CHECKPQSIG` `(sig pubkey -- bool)`: checks a PQ signature, pushing whether it signed.
