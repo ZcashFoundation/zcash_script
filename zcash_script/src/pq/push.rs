@@ -14,6 +14,10 @@ const OP_PUSHDATA2: u8 = 0x4d;
 const MAX_DIRECT_PUSH: usize = 0x4b;
 /// The one-byte item that `OP_1NEGATE` pushes, the script encoding of -1.
 const NEGATIVE_ONE: u8 = 0x81;
+/// The longest item that `OP_PUSHDATA1` pushes, with its one-byte length.
+const MAX_PUSHDATA1: usize = u8::MAX as usize;
+/// The longest item that `OP_PUSHDATA2` pushes, with its two-byte length.
+const MAX_PUSHDATA2: usize = u16::MAX as usize;
 
 // Every push fits an `OP_PUSHDATA2` length.
 const _: () = assert!(Push::MAX_SIZE <= u16::MAX as usize);
@@ -114,13 +118,23 @@ impl Push {
 
     /// The length of the push's encoding, its opcode, any length and its item.
     pub fn encoded_len(&self) -> usize {
-        match self.0[..] {
+        Self::encoded_len_of(&self.0)
+    }
+
+    /// The length of the shortest push of `item`: its opcode, any length and the item.
+    ///
+    /// It is [`Push::encoded_len`] of a push of `item`, without building one. It is defined for
+    /// every item, so it can size a push that [`Push::new`] would refuse: an item longer than
+    /// `u16::MAX` bytes takes `OP_PUSHDATA4`.
+    pub const fn encoded_len_of(item: &[u8]) -> usize {
+        match item {
             // `OP_0`, `OP_1NEGATE`, and `OP_1` through `OP_16` push these themselves.
             [] | [NEGATIVE_ONE] | [1..=16] => 1,
-            _ => match self.0.len() {
+            _ => match item.len() {
                 len @ ..=MAX_DIRECT_PUSH => 1 + len,
-                len @ ..=0xff => 2 + len,
-                len => 3 + len,
+                len @ ..=MAX_PUSHDATA1 => 2 + len,
+                len @ ..=MAX_PUSHDATA2 => 3 + len,
+                len => 5 + len,
             },
         }
     }
@@ -299,11 +313,27 @@ mod tests {
             }
             assert_eq!(encoded, expected, "item of {} bytes", item.len());
             assert_eq!(push.encoded_len(), encoded.len());
+            assert_eq!(Push::encoded_len_of(&item), encoded.len());
             assert_eq!(encoded, check_tests::push(&item));
             encoded.push(0x75);
             let (decoded, rest) = Push::decode(&encoded, Push::MAX_SIZE).unwrap();
             assert_eq!((decoded, rest), (push, &[0x75][..]));
         }
+    }
+
+    /// The length of a push is defined beyond [`Push::MAX_SIZE`], up to `OP_PUSHDATA4`.
+    #[test]
+    fn push_lengths_are_total() {
+        for (len, exp_encoded_len) in [
+            (Push::MAX_SIZE + 1, Push::MAX_SIZE + 4),
+            (MAX_PUSHDATA2, MAX_PUSHDATA2 + 3),
+            (MAX_PUSHDATA2 + 1, MAX_PUSHDATA2 + 6),
+        ] {
+            assert_eq!(Push::encoded_len_of(&vec![0x2a; len]), exp_encoded_len);
+        }
+        const SIGNATURE: [u8; MAX_ARGUMENT_BYTES] = [0; MAX_ARGUMENT_BYTES];
+        const SIGNATURE_PUSH: usize = Push::encoded_len_of(&SIGNATURE);
+        assert_eq!(SIGNATURE_PUSH, MAX_ARGUMENT_BYTES + 3);
     }
 
     #[test]
