@@ -1,0 +1,26 @@
+# cargo-deny configuration. `.github/workflows/dependencies.yml` runs the `bans` and `sources`
+# checks over the workspace with no features, with `--all-features`, and with
+# `--no-default-features`.
+
+[bans]
+# One version of each crate, so a duplicate is a decision recorded below rather than drift.
+multiple-versions = "deny"
+wildcards = "deny"
+# The workspace's own path dependencies are not wildcards.
+allow-wildcard-paths = true
+skip = [
+    # `bip32` 0.6, which the `descriptor` feature uses and whose version has to match the ECC
+    # crates, depends on the 0.11 generation of the RustCrypto hashes. This crate stays on
+    # `sha2` 0.10 and `ripemd` 0.1, which Zebra and the ECC crates also use.
+    { crate = "block-buffer@0.12.1", reason = "pulled in by bip32 0.6" },
+    { crate = "cpufeatures@0.3.1", reason = "pulled in by bip32 0.6" },
+    { crate = "crypto-common@0.2.2", reason = "pulled in by bip32 0.6" },
+    { crate = "digest@0.11.3", reason = "pulled in by bip32 0.6" },
+    { crate = "ripemd@0.2.0", reason = "pulled in by bip32 0.6" },
+    { crate = "sha2@0.11.0", reason = "pulled in by bip32 0.6" },
+]
+
+[sources]
+# Only crates.io: no other registry and no git dependencies.
+unknown-registry = "deny"
+unknown-git = "deny"
