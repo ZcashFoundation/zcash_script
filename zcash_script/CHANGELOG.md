@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- `pq::CheckOpcode`, which names the PQ check opcodes `OP_CHECKPQSIG`, `OP_CHECKPQSIGVERIFY` and
+  `OP_CHECKPQSIGADD`, with conversions to and from their bytes and the `PossiblyBad` opcodes the
+  parser decodes them as.
+- `pq::MAX_INPUT_PUSHES`, the most items a PQ input script may push.
+
 ## [0.7.0] - 2026-12-14
 
 This section replaces the one for 0.7.0-pre.0; the library code has not changed since then.
