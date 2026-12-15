@@ -248,6 +248,32 @@ Dependency checks (`.github/workflows/dependencies.yml`) run `cargo deny check b
 configured by `deny.toml`. A new duplicate crate version fails them; record an unavoidable one in
 `deny.toml`'s `skip` list with its reason.
 
+### Mutation Testing
+
+cargo-mutants (https://mutants.rs) edits the code one small change at a time (an operator
+flipped, a guard replaced by `true`, a function body replaced by a default value) and runs the
+tests on each mutant. A mutant the tests still pass on is "missed": behaviour no test pins. In a
+consensus-critical crate, a missed mutant in evaluation or parsing is a rule that could change
+without anyone noticing. `.cargo/mutants.toml` configures it (every feature on, test data
+excluded), and `.github/workflows/mutants.yml` runs it:
+
+- on a pull request, only on the code the pull request changes; a missed mutant fails the job;
+- weekly and on demand, on every mutant across eight shards; that run reports what it misses
+  without failing, since the crate does not yet catch every mutant.
+
+Run the pull-request check locally before pushing a change to library code (cargo-mutants needs
+Rust 1.88 or later to install, while the mutants build with the pinned toolchain):
+
+```sh
+cargo +stable install cargo-mutants --locked --version 27.1.0
+git diff master...HEAD > pr.diff
+cargo mutants --package zcash_script --in-diff pr.diff
+```
+
+For each missed mutant, add the test that kills it. If a mutant cannot be killed because it does
+not change behaviour (an equivalent mutant), say so in the pull request rather than adding a test
+that asserts nothing; exclude it in `.cargo/mutants.toml` only with a comment saying why.
+
 Known issue on `master`: `RUSTDOCFLAGS=-Dwarnings cargo doc --no-deps` fails with "this URL is
 not a hyperlink" at `zcash_script/src/opcode/push_value.rs:354`. CI does not run it. Do not add
 new rustdoc warnings.
@@ -344,8 +370,10 @@ These follow the conventions of `zcash/librustzcash`, so that a test reads the s
 5. For changes to evaluation or parsing: a short fuzz run, and a statement of why the change
    keeps today's consensus behaviour, which Zebra enforces through this crate, or which ZIP rule
    it implements.
-6. `CHANGELOG.md` updated under `[Unreleased]` for any user-visible change.
-7. Each commit made with AI help ends with a `Co-Authored-By:` trailer naming the model.
-8. Report which commands you ran and their results. Do not claim "tests pass" for a narrower run.
-9. If you found a critical bug, the user has been warned, a local test confirms it, and nothing
-   about it has been made public without the user's explicit acceptance.
+6. For changes to library code: `cargo mutants --package zcash_script --in-diff pr.diff` with no
+   missed mutants, or each one explained.
+7. `CHANGELOG.md` updated under `[Unreleased]` for any user-visible change.
+8. Each commit made with AI help ends with a `Co-Authored-By:` trailer naming the model.
+9. Report which commands you ran and their results. Do not claim "tests pass" for a narrower run.
+10. If you found a critical bug, the user has been warned, a local test confirms it, and nothing
+    about it has been made public without the user's explicit acceptance.
