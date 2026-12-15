@@ -8,26 +8,32 @@ script: parsing, building, classifying, and evaluating the scripts that lock and
 transparent outputs. Zebra and other node and wallet software use it to validate
 transactions, so the evaluator is **consensus-critical**.
 
-The C++ interpreter from zcashd is the reference behaviour. The FFI wrapper around it
-(`libzcash_script`) was removed from this repository after its 0.2.0 release; its source
-remains in the Git history.
+zcashd is deprecated. Zebra is the Zcash node, and it validates transparent scripts through this
+crate, so the crate's current behaviour is what the network enforces: a change to evaluation here
+is a change to Zebra's consensus. The interpreter was ported from zcashd's C++ interpreter, which
+remains the historical reference for why an inherited legacy rule is what it is. The FFI wrapper
+around that interpreter (`libzcash_script`) was removed from this repository after its 0.2.0
+release; its source remains in the Git history.
 
 ## Consensus-Critical Code: Rules Above All Others
 
 - **A change to what a script evaluates to is a consensus change.** For every script, flag set,
-  and signature checker, the evaluator must accept exactly what zcashd accepts and reject exactly
-  what zcashd rejects. A node that disagrees forks off the network. "More correct" than zcashd is
-  still wrong.
+  and signature checker, the evaluator must keep accepting exactly what it accepts today and
+  rejecting exactly what it rejects, unless a ZIP changes the rule. Zebra enforces these results,
+  and a node that disagrees forks off the network. "More correct" than the deployed rules is still
+  wrong.
 - **Do not change evaluation behaviour unless the task asks for it.** A refactor of
   `interpreter.rs`, `opcode/`, `script/`, `num.rs`, `signature.rs`, or `pq.rs` must leave every
-  result and every error unchanged. If you think zcashd behaves strangely, report it; do not "fix"
-  it. Examples of deliberate quirks: `OP_ELSE` may appear several times in one conditional and
-  toggles the branch each time; operations in a branch that does not execute still count toward
-  the 201-operation limit; disabled opcodes fail even in a branch that does not execute.
-- **Cite the source of every rule.** When code follows zcashd, link the zcashd source at a tagged
-  version (see `opcode/push_value.rs` for the existing form). When it follows a ZIP, name the ZIP
-  and its section. ZIP 273 (`pq` module) is still a Draft; keep the code and the docs in step with
-  the ZIP as merged, and say so in the changelog when it changes.
+  result and every error unchanged. If you think a rule behaves strangely, report it; do not
+  "fix" it. Examples of deliberate quirks, inherited from zcashd: `OP_ELSE` may appear several
+  times in one conditional and toggles the branch each time; operations in a branch that does not
+  execute still count toward the 201-operation limit; disabled opcodes fail even in a branch that
+  does not execute.
+- **Cite the source of every rule.** When it follows a ZIP or the protocol specification, name it
+  and the section. When it keeps a legacy rule inherited from zcashd, link the zcashd source at a
+  tagged version (see `opcode/push_value.rs` for the existing form). ZIP 273 (`pq` module) is
+  still a Draft; keep the code and the docs in step with the ZIP as merged, and say so in the
+  changelog when it changes.
 - **Errors are API too.** `interpreter::Error`, `pq::Error`, and `script::Error` are matched on by
   downstream crates. Keep the error a script fails with stable, including which opcode is
   reported. `interpreter::Error` and `pq::Error` are `#[non_exhaustive]`; `script::Error` is not,
@@ -89,7 +95,7 @@ is checked against the code.
   the conjunction of the stack. `IF`/`NOTIF` push (false, without popping, inside a skipped
   branch), `ELSE` negates the top, `ENDIF` pops.
 - So `IF`/`NOTIF` ... `ENDIF` must nest like balanced brackets, while `ELSE` may appear any number
-  of times and toggles each time. That is zcashd's behaviour; keep it.
+  of times and toggles each time. That is the deployed rule, inherited from zcashd; keep it.
 - Control opcodes run inside skipped branches, operations there still count toward the 201, and
   parsing errors (disabled opcodes, oversized pushes) fail wherever they are, executed or not.
 - `pq::check_body` uses this: it runs a body under one outer false condition, so nothing executes
@@ -104,10 +110,11 @@ is checked against the code.
 - Law: `refine` after `weaken` returns the original. `weaken` is a section and `refine` its
   retraction, so each stricter type embeds in the looser one (our framing). Untested; a property
   test is welcome.
-- Chain data is evaluated as `PossiblyBad`, so an unknown opcode fails only if it is reached, as in
-  zcashd. Parsing a whole script first and then evaluating gives the same results as the
-  interleaved parse-and-run of `Code::eval`, but not the same errors (see `script::FromChain`).
-  Since errors are API, use the interleaved form wherever zcashd does.
+- Chain data is evaluated as `PossiblyBad`, so an unknown opcode fails only if it is reached, as
+  the deployed rules require. Parsing a whole script first and then evaluating gives the same
+  results as the interleaved parse-and-run of `Code::eval`, but not the same errors (see
+  `script::FromChain`).
+  Since errors are API, keep the interleaved form wherever the code uses it today.
 
 ### Encodings are section and retraction, and must be canonical
 
@@ -239,8 +246,9 @@ new rustdoc warnings.
 - One logical change per commit. Keep mechanical changes (renames, moves) in their own commits,
   separate from behaviour changes.
 - Title: a short imperative sentence with no prefix, for example "Mark pq::Error as
-  non-exhaustive". Body: what was wrong or missing, what the commit changes, and the ZIP or zcashd
-  reference, wrapped at about 72 columns.
+  non-exhaustive". Body: what was wrong or missing, what the commit changes, and the ZIP or
+  specification reference (or the zcashd source, for an inherited legacy rule), wrapped at about
+  72 columns.
 - Do not add dependencies without asking the maintainers; the dependency list is deliberately
   small, and some versions must match Zebra and the ECC crates (see the notes in `Cargo.toml`).
 
@@ -267,7 +275,8 @@ new rustdoc warnings.
 3. `cargo test`, `cargo test --all-features`, `cargo test --no-default-features`
 4. `cargo package`
 5. For changes to evaluation or parsing: a short fuzz run, and a statement of why the change
-   keeps parity with zcashd, or which ZIP rule it implements.
+   keeps today's consensus behaviour, which Zebra enforces through this crate, or which ZIP rule
+   it implements.
 6. `CHANGELOG.md` updated under `[Unreleased]` for any user-visible change.
 7. Each commit made with AI help ends with a `Co-Authored-By:` trailer naming the model.
 8. Report which commands you ran and their results. Do not claim "tests pass" for a narrower run.
