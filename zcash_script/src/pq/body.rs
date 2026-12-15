@@ -151,6 +151,22 @@ fn push_key(index: usize, key: &[u8], sizes: SchemeSizes) -> Result<PossiblyBad,
         })
 }
 
+/// Refuses the counts of a threshold body that no spend could satisfy or run.
+fn check_counts(threshold: u8, count: usize) -> Result<(), BodyError> {
+    if count < 2 {
+        Err(BodyError::TooFewKeys { count })
+    } else if count > MAX_KEYS {
+        Err(BodyError::TooManyKeys { count })
+    } else if threshold == 0 || usize::from(threshold) > max_threshold(count) {
+        Err(BodyError::Threshold {
+            threshold,
+            keys: count,
+        })
+    } else {
+        Ok(())
+    }
+}
+
 /// The encoding of `body`, if [`check_body`] accepts it.
 fn checked(body: script::Component<PossiblyBad>) -> Result<script::Code, BodyError> {
     let body = script::Code(body.to_bytes());
@@ -181,7 +197,9 @@ pub fn single_key_body(public_key: &[u8], sizes: SchemeSizes) -> Result<script::
 /// <K1> OP_CHECKPQSIG <K2> OP_CHECKPQSIGADD … <Kn> OP_CHECKPQSIGADD <threshold> OP_NUMEQUAL
 /// ```
 ///
-/// The body checks the keys in the order given, and it may repeat a key; consensus accepts
+/// The keys may be given as any iterator that knows its length, such as a slice or a `map` over
+/// one, of anything that is `AsRef<[u8]>`. The body checks the keys in the order given, and it
+/// may repeat a key; consensus accepts
 /// either. It is the threshold body of ZIP 48 Revision 1 only when the keys are pairwise
 /// distinct and sorted in ascending order of their encodings, which ZIP 48 requires so that
 /// every cosigner builds the same body. A wallet sorts and checks its keys before calling this.
@@ -202,46 +220,43 @@ pub fn single_key_body(public_key: &[u8], sizes: SchemeSizes) -> Result<script::
 ///   longer than 520 bytes.
 /// - [`BodyError::Body`] if [`check_body`] refuses the body, which long keys can make longer
 ///   than [`MAX_BODY_BYTES`].
-pub fn threshold_body<K: AsRef<[u8]>>(
+pub fn threshold_body<I>(
     threshold: u8,
-    public_keys: &[K],
+    public_keys: I,
     sizes: SchemeSizes,
-) -> Result<script::Code, BodyError> {
-    let count = public_keys.len();
-    if count < 2 {
-        Err(BodyError::TooFewKeys { count })
-    } else if count > MAX_KEYS {
-        Err(BodyError::TooManyKeys { count })
-    } else if threshold == 0 || usize::from(threshold) > max_threshold(count) {
-        Err(BodyError::Threshold {
-            threshold,
-            keys: count,
+) -> Result<script::Code, BodyError>
+where
+    I: IntoIterator,
+    I::Item: AsRef<[u8]>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let public_keys = public_keys.into_iter();
+    check_counts(threshold, public_keys.len())?;
+    check_signature_size(sizes)?;
+    let checks = public_keys
+        .take(MAX_KEYS + 1)
+        .enumerate()
+        .map(|(index, key)| {
+            let check = if index == 0 {
+                CheckOpcode::Sig
+            } else {
+                CheckOpcode::SigAdd
+            };
+            push_key(index, key.as_ref(), sizes).map(|push| [push, check.into()])
         })
-    } else {
-        check_signature_size(sizes)?;
-        let checks = public_keys
-            .iter()
-            .enumerate()
-            .map(|(index, key)| {
-                let check = if index == 0 {
-                    CheckOpcode::Sig
-                } else {
-                    CheckOpcode::SigAdd
-                };
-                push_key(index, key.as_ref(), sizes).map(|push| [push, check.into()])
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        checked(script::Component(
-            checks
-                .into_iter()
-                .flatten()
-                .chain([
-                    Opcode::PushValue(pattern::push_num(threshold.into())).into(),
-                    op::NUMEQUAL.into(),
-                ])
-                .collect(),
-        ))
-    }
+        .collect::<Result<Vec<_>, _>>()?;
+    // An iterator can misreport its length, so the counts are checked again on the keys it gave.
+    check_counts(threshold, checks.len())?;
+    checked(script::Component(
+        checks
+            .into_iter()
+            .flatten()
+            .chain([
+                Opcode::PushValue(pattern::push_num(threshold.into())).into(),
+                op::NUMEQUAL.into(),
+            ])
+            .collect(),
+    ))
 }
 
 /// The item that `opcode` pushes, if it is a push in its shortest encoding.
@@ -448,6 +463,65 @@ mod tests {
         }
     }
 
+    /// Keys given by an iterator build the same body as the same keys in a slice.
+    #[test]
+    fn threshold_bodies_take_keys_from_an_iterator() {
+        let keys = keys(3, BONSAI_KEY_BYTES);
+        assert_eq!(
+            threshold_body(2, keys.iter().map(Vec::as_slice), bonsai()).map(|body| body.0),
+            threshold_body(2, &keys, bonsai()).map(|body| body.0)
+        );
+    }
+
+    /// An iterator whose `len` is wrong cannot make the builder skip its count checks.
+    #[test]
+    fn threshold_bodies_count_the_keys_they_are_given() {
+        /// Yields `keys`, but reports `len` keys.
+        struct Misreported<'a> {
+            keys: core::slice::Iter<'a, Vec<u8>>,
+            len: usize,
+        }
+        impl<'a> Iterator for Misreported<'a> {
+            type Item = &'a Vec<u8>;
+            fn next(&mut self) -> Option<Self::Item> {
+                self.keys.next()
+            }
+        }
+        impl ExactSizeIterator for Misreported<'_> {
+            fn len(&self) -> usize {
+                self.len
+            }
+        }
+        let one = keys(1, BONSAI_KEY_BYTES);
+        let many = keys(MAX_KEYS + 1, 1);
+        assert_eq!(
+            threshold_body(
+                1,
+                Misreported {
+                    keys: one.iter(),
+                    len: 2
+                },
+                bonsai()
+            )
+            .err(),
+            Some(BodyError::TooFewKeys { count: 1 })
+        );
+        assert_eq!(
+            threshold_body(
+                1,
+                Misreported {
+                    keys: many.iter(),
+                    len: 2
+                },
+                sizes(1)
+            )
+            .err(),
+            Some(BodyError::TooManyKeys {
+                count: MAX_KEYS + 1
+            })
+        );
+    }
+
     #[test]
     fn threshold_bodies_take_keys_unsorted_or_repeated() {
         let keys = keys(3, BONSAI_KEY_BYTES);
@@ -626,13 +700,13 @@ mod tests {
     fn signatures_longer_than_an_argument_are_refused() {
         let key = [7; BONSAI_KEY_BYTES];
         let body = single_key_body(&key, bonsai()).unwrap().0;
-        let threshold = threshold_body(1, &[key, key], bonsai()).unwrap().0;
+        let threshold = threshold_body(1, [key, key], bonsai()).unwrap().0;
         let too_long = SchemeSizes::new(BONSAI_KEY_BYTES, MAX_ARGUMENT_BYTES + 1).unwrap();
         let expected = Some(BodyError::SignatureSize {
             len: MAX_ARGUMENT_BYTES + 1,
         });
         assert_eq!(single_key_body(&key, too_long).err(), expected);
-        assert_eq!(threshold_body(1, &[key, key], too_long).err(), expected);
+        assert_eq!(threshold_body(1, [key, key], too_long).err(), expected);
         assert_eq!(parse_single_key_body(&body, too_long), None);
         assert_eq!(parse_threshold_body(&threshold, too_long), None);
     }

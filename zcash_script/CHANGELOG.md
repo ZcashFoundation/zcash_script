@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pq::InputScriptError`.
 - `pq::PushError`, which `pq::Push::new` returns.
 - `pq::single_key_body` and `pq::threshold_body`, which build the single-key body of ZIP 273 and a
-  threshold body from keys given as bytes and the scheme's `pq::SchemeSizes`, and
+  threshold body from keys given as bytes (for a threshold body, by any iterator that knows its
+  length) and the scheme's `pq::SchemeSizes`, and
   `pq::parse_single_key_body` and `pq::parse_threshold_body`, which read them back. They refuse a
   key of another size than the scheme's, which no spend could check, so that every body they
   accept can be spent. A threshold body is ZIP 48 Revision 1's only when
