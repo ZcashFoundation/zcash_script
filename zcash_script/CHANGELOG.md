@@ -10,29 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `pq::CheckOpcode`, which names the PQ check opcodes `OP_CHECKPQSIG`, `OP_CHECKPQSIGVERIFY` and
-  `OP_CHECKPQSIGADD`, with conversions to and from their bytes and the `PossiblyBad` opcodes the
-  parser decodes them as.
+- `pq::CheckOpcode`, which names the PQ check opcodes, with conversions to and from their bytes and
+  their `PossiblyBad` opcodes.
 - `pq::MAX_INPUT_PUSHES`, the most items a PQ input script may push.
-- `pq::Push`, one item of a PQ input script, which may exceed the 520-byte limit of
-  `opcode::PushValue`, with its shortest encoding and a decoder, and `Push::encoded_len_of`, the
-  length of the shortest push of an item, which is `const` and needs no `Push`.
-- `pq::InputScript`, an owned PQ input script built from its arguments and body, with
-  `InputScript::encode`, which encodes one from borrowed arguments and body, and
-  `pq::InputScriptError`.
-- `pq::PushError`, which `pq::Push::new` returns.
-- `pq::single_key_body` and `pq::threshold_body`, which build the single-key body of ZIP 273 and a
-  threshold body from keys given as bytes (for a threshold body, by any iterator that knows its
-  length) and the scheme's `pq::SchemeSizes`, and
-  `pq::parse_single_key_body` and `pq::parse_threshold_body`, which read them back, borrowing the
-  keys from the body. They refuse a
-  key of another size than the scheme's, which no spend could check, so that every body they
-  accept can be spent. A threshold body is ZIP 48 Revision 1's only when
-  its keys are distinct and sorted, which these leave to the caller. Also `pq::BodyError`;
-  `pq::BodyParseError`, which says why a parser refuses a body: too long, not the template's
-  shape, or the template's shape around a threshold and keys that the builder refuses, with the
-  builder's `pq::BodyError`; and `pq::ThresholdBody`, whose `to_body` builds the body back.
-- `pq::SchemeSizes::new`, a `const` constructor that refuses signatures of 0 bytes.
+- `pq::Push` and `pq::PushError`, one item of a PQ input script, which may exceed the 520-byte limit
+  of `opcode::PushValue`.
+- `pq::InputScript` and `pq::InputScriptError`, an owned PQ input script.
+- `pq::single_key_body` and `pq::threshold_body`, which build the standard PQ bodies for a scheme's
+  `pq::SchemeSizes`, and `pq::parse_single_key_body` and `pq::parse_threshold_body`, which read
+  them back. Also `pq::BodyError`, `pq::BodyParseError`, and `pq::ThresholdBody`.
+- `pq::SchemeSizes::new`.
 
 ## [0.7.0] - 2026-12-14
 
