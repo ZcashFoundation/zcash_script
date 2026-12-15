@@ -125,7 +125,7 @@ mod push;
 
 pub use body::{
     parse_single_key_body, parse_threshold_body, single_key_body, threshold_body, BodyError,
-    ThresholdBody,
+    BodyParseError, ThresholdBody,
 };
 pub use push::{InputScript, InputScriptError, Push, PushError};
 

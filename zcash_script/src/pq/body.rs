@@ -11,12 +11,12 @@
 use alloc::vec::Vec;
 
 use super::{
-    check_body, CheckOpcode, Error, SchemeSizes, MAX_ARGUMENT_BYTES, MAX_BODY_BYTES,
-    MAX_INPUT_CHECKS, MAX_INPUT_SCRIPT_BYTES,
+    check_body, read_push, CheckOpcode, Error, PushedValue, SchemeSizes, MAX_ARGUMENT_BYTES,
+    MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_INPUT_SCRIPT_BYTES,
 };
 use crate::{
     interpreter, num, op,
-    opcode::{push_value::LargeValue, PossiblyBad},
+    opcode::{push_value::LargeValue, Operation, PossiblyBad},
     pattern, pv,
     script::{self, Evaluable as _},
     Opcode,
@@ -119,7 +119,7 @@ impl ThresholdBody {
     /// threshold and keys, in the same order, for the same scheme.
     pub fn to_body(&self) -> script::Code {
         threshold_body(self.threshold, &self.public_keys, self.sizes)
-            .expect("only `parse_threshold_body` makes one, from a body the builder accepts")
+            .expect("only `parse_threshold_body` makes one, from a body the builder built")
     }
 }
 
@@ -259,41 +259,119 @@ where
     ))
 }
 
-/// The item that `opcode` pushes, if it is a push in its shortest encoding.
-fn minimal_push(opcode: &PossiblyBad) -> Option<Vec<u8>> {
-    match opcode {
-        PossiblyBad::Good(Opcode::PushValue(push)) if push.is_minimal_push() => Some(push.value()),
-        _ => None,
+/// An error reading a standard PQ body.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum BodyParseError {
+    /// The body is longer than [`MAX_BODY_BYTES`], which [`check_body`] refuses whatever it
+    /// holds, so it is not read.
+    #[error("PQ body is {len} bytes, more than {MAX_BODY_BYTES}")]
+    TooLong {
+        /// The body's length.
+        len: usize,
+    },
+    /// The body does not have the template's shape, with every push in its shortest
+    /// encoding, so no input to the builder could produce it.
+    #[error("PQ body does not have the template's shape")]
+    NotTemplate,
+    /// The body has the template's shape, but the builder refuses the threshold and keys it
+    /// encodes, for this error.
+    #[error("the builder refuses the PQ body's contents: {0}")]
+    Refused(BodyError),
+}
+
+/// An instruction of a body: the item a push pushes, or an opcode that is not a push.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token<'a> {
+    Push(&'a [u8]),
+    Op(u8),
+}
+
+/// The items that `OP_1NEGATE` and `OP_1` through `OP_16` push, which a body does not hold as
+/// bytes: `0x81` at index 0, and `n` at index `n`.
+static SMALL_ITEMS: [u8; 17] = [0x81, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+/// The item of `value`, borrowed from the body or from [`SMALL_ITEMS`].
+fn item<'a>(value: &PushedValue<'a>) -> &'a [u8] {
+    match *value {
+        PushedValue::Bytes(bytes) => bytes,
+        PushedValue::Small(byte) => {
+            let index = if byte == SMALL_ITEMS[0] {
+                0
+            } else {
+                usize::from(byte)
+            };
+            &SMALL_ITEMS[index..=index]
+        }
     }
 }
 
-/// The key that `opcode` pushes, if it pushes one the way the builders do for `sizes`.
-fn key(opcode: &PossiblyBad, sizes: SchemeSizes) -> Option<Vec<u8>> {
-    minimal_push(opcode).filter(|key| is_usable_key(key, sizes))
+/// The instructions of `body`, if every push in it is complete and in its shortest encoding.
+///
+/// It reads the bytes without copying them, and without the script parser's 520-byte limit
+/// on a push, so a key of any length is read, and refused by the builder.
+fn tokens(body: &[u8]) -> Option<Vec<Token<'_>>> {
+    let mut tokens = Vec::new();
+    let mut rest = body;
+    while let [opcode, after_opcode @ ..] = rest {
+        match read_push(rest, MAX_BODY_BYTES) {
+            Ok((value, after)) => {
+                tokens.push(Token::Push(item(&value)));
+                rest = after;
+            }
+            Err(Error::NotPushOnly) => {
+                tokens.push(Token::Op(*opcode));
+                rest = after_opcode;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(tokens)
 }
 
-/// Whether `opcode` is `check`.
-fn is_check(opcode: &PossiblyBad, check: CheckOpcode) -> bool {
-    CheckOpcode::from_opcode(opcode) == Some(check)
+/// The tokens of `body`, or why they cannot be read.
+fn checked_tokens(body: &[u8]) -> Result<Vec<Token<'_>>, BodyParseError> {
+    if body.len() > MAX_BODY_BYTES {
+        Err(BodyParseError::TooLong { len: body.len() })
+    } else {
+        tokens(body).ok_or(BodyParseError::NotTemplate)
+    }
 }
 
-/// The opcodes of `body`, if the scheme's signatures fit an argument, [`check_body`] accepts the
-/// body, and the script parser reads all of it.
-fn parse(body: &[u8], sizes: SchemeSizes) -> Option<script::Component<PossiblyBad>> {
-    // Checking the length first keeps an oversized body from being copied.
-    (check_signature_size(sizes).is_ok() && body.len() <= MAX_BODY_BYTES)
-        .then(|| script::Code(body.to_vec()))
-        .filter(|body| check_body(body).is_ok())
-        .and_then(|body| script::Component::parse(&body).ok())
+/// `parsed`, if the builder's verdict `built` on what `body` encodes is `body` itself.
+///
+/// Every push of a body with the template's shape is in its shortest encoding, as the
+/// builders write it, so the builder gives back `body` whenever it accepts what `body`
+/// encodes. Comparing the bytes keeps that true by construction.
+fn confirmed<T>(
+    body: &[u8],
+    built: Result<script::Code, BodyError>,
+    parsed: T,
+) -> Result<T, BodyParseError> {
+    match built {
+        Ok(built) if built.0 == body => Ok(parsed),
+        Ok(_) => Err(BodyParseError::NotTemplate),
+        Err(error) => Err(BodyParseError::Refused(error)),
+    }
 }
 
 /// The key that a single-key body checks, if `body` is exactly what [`single_key_body`]
 /// builds for it under the scheme with `sizes`.
-pub fn parse_single_key_body(body: &[u8], sizes: SchemeSizes) -> Option<Vec<u8>> {
-    parse(body, sizes).and_then(|body| match &body.0[..] {
-        [push, check] if is_check(check, CheckOpcode::Sig) => key(push, sizes),
-        _ => None,
-    })
+///
+/// # Errors
+///
+/// - [`BodyParseError::TooLong`] if `body` is longer than [`MAX_BODY_BYTES`].
+/// - [`BodyParseError::NotTemplate`] if `body` is not a push in its shortest encoding followed
+///   by `OP_CHECKPQSIG`.
+/// - [`BodyParseError::Refused`] with the error of [`single_key_body`] for the key `body`
+///   pushes, if it refuses it.
+pub fn parse_single_key_body(body: &[u8], sizes: SchemeSizes) -> Result<Vec<u8>, BodyParseError> {
+    match checked_tokens(body)?[..] {
+        [Token::Push(key), Token::Op(check)] if check == CheckOpcode::Sig.byte() => {
+            confirmed(body, single_key_body(key, sizes), key.to_vec())
+        }
+        _ => Err(BodyParseError::NotTemplate),
+    }
 }
 
 /// The threshold and keys of a threshold body, if `body` is exactly what [`threshold_body`]
@@ -302,34 +380,53 @@ pub fn parse_single_key_body(body: &[u8], sizes: SchemeSizes) -> Option<Vec<u8>>
 /// The keys come back in the order the body checks them, and may be unsorted or repeated, as
 /// consensus allows. A caller that needs a ZIP 48 Revision 1 threshold body checks that they
 /// are pairwise distinct and sorted.
-pub fn parse_threshold_body(body: &[u8], sizes: SchemeSizes) -> Option<ThresholdBody> {
-    parse(body, sizes).and_then(|body| match &body.0[..] {
-        [first, sig, rest @ .., threshold, numequal]
-            if is_check(sig, CheckOpcode::Sig)
-                && *numequal == PossiblyBad::from(op::NUMEQUAL)
-                && !rest.is_empty()
+///
+/// # Errors
+///
+/// - [`BodyParseError::TooLong`] if `body` is longer than [`MAX_BODY_BYTES`].
+/// - [`BodyParseError::NotTemplate`] if `body` is not a key push and `OP_CHECKPQSIG`, any
+///   number of key pushes each followed by `OP_CHECKPQSIGADD`, then a threshold of 0 to 255
+///   and `OP_NUMEQUAL`, with every push and the threshold in their shortest encodings.
+/// - [`BodyParseError::Refused`] with the error of [`threshold_body`] for the threshold and
+///   keys `body` encodes, if it refuses them: for example [`BodyError::TooFewKeys`] for a
+///   template of one key.
+pub fn parse_threshold_body(
+    body: &[u8],
+    sizes: SchemeSizes,
+) -> Result<ThresholdBody, BodyParseError> {
+    let tokens = checked_tokens(body)?;
+    match &tokens[..] {
+        [Token::Push(first), Token::Op(sig), rest @ .., Token::Push(threshold), Token::Op(numequal)]
+            if *sig == CheckOpcode::Sig.byte()
+                && *numequal == Operation::OP_NUMEQUAL as u8
                 && rest.len() % 2 == 0 =>
         {
-            let public_keys = core::iter::once(key(first, sizes))
-                .chain(rest.chunks(2).map(|pair| match pair {
-                    [push, add] if is_check(add, CheckOpcode::SigAdd) => key(push, sizes),
+            let public_keys = core::iter::once(Some(*first))
+                .chain(rest.chunks(2).map(|pair| match *pair {
+                    [Token::Push(key), Token::Op(add)] if add == CheckOpcode::SigAdd.byte() => {
+                        Some(key)
+                    }
                     _ => None,
                 }))
-                .collect::<Option<Vec<_>>>()?;
-            minimal_push(threshold)
-                .and_then(|threshold| num::parse(&threshold, true, None).ok())
+                .collect::<Option<Vec<_>>>()
+                .ok_or(BodyParseError::NotTemplate)?;
+            let threshold = num::parse(threshold, true, None)
+                .ok()
                 .and_then(|threshold| u8::try_from(threshold).ok())
-                .filter(|&threshold| {
-                    (1..=max_threshold(public_keys.len())).contains(&usize::from(threshold))
-                })
-                .map(|threshold| ThresholdBody {
+                .ok_or(BodyParseError::NotTemplate)?;
+            let built = threshold_body(threshold, &public_keys, sizes);
+            confirmed(
+                body,
+                built,
+                ThresholdBody {
                     threshold,
-                    public_keys,
+                    public_keys: public_keys.into_iter().map(<[u8]>::to_vec).collect(),
                     sizes,
-                })
+                },
+            )
         }
-        _ => None,
-    })
+        _ => Err(BodyParseError::NotTemplate),
+    }
 }
 
 #[cfg(test)]
@@ -375,21 +472,21 @@ mod tests {
         expected.extend_from_slice(&key);
         expected.push(OP_CHECKPQSIG);
         assert_eq!(body.0, expected);
-        assert_eq!(parse_single_key_body(&body.0, bonsai()), Some(key.to_vec()));
-        assert_eq!(parse_threshold_body(&body.0, bonsai()), None);
+        assert_eq!(parse_single_key_body(&body.0, bonsai()), Ok(key.to_vec()));
+        assert_eq!(
+            parse_threshold_body(&body.0, bonsai()),
+            Err(BodyParseError::NotTemplate)
+        );
         for len in [1, 0x4c, MAX_KEY_BYTES] {
             let key = vec![7; len];
             let body = single_key_body(&key, sizes(len)).unwrap();
-            assert_eq!(
-                parse_single_key_body(&body.0, sizes(len)),
-                Some(key.to_vec())
-            );
+            assert_eq!(parse_single_key_body(&body.0, sizes(len)), Ok(key.to_vec()));
         }
         // Keys that a small-number opcode or a one-byte push carries.
         for key in [vec![5], vec![0x81], vec![0]] {
             let body = single_key_body(&key, sizes(1)).unwrap();
             assert_eq!(body.0.len(), if key == [0] { 3 } else { 2 });
-            assert_eq!(parse_single_key_body(&body.0, sizes(1)), Some(key));
+            assert_eq!(parse_single_key_body(&body.0, sizes(1)), Ok(key));
         }
         // A body cannot push an empty key or one of more than 520 bytes, whatever the scheme.
         for len in [0, MAX_KEY_BYTES + 1] {
@@ -415,16 +512,36 @@ mod tests {
         let mut long_push = vec![0x4c, 0x28];
         long_push.extend_from_slice(&key);
         long_push.push(OP_CHECKPQSIG);
-        for body in [
-            verify,
-            trailing,
-            long_push,
-            vec![OP_CHECKPQSIG],
-            vec![0x00, OP_CHECKPQSIG],
-            vec![0x01, 0x07, OP_CHECKPQSIG],
+        let not_template = Err(BodyParseError::NotTemplate);
+        for (body, exp_parsed) in [
+            (verify, not_template.clone()),
+            (trailing, not_template.clone()),
+            (long_push, not_template.clone()),
+            (vec![OP_CHECKPQSIG], not_template.clone()),
+            // `OP_7` is the shortest push of 7.
+            (vec![0x01, 0x07, OP_CHECKPQSIG], not_template),
+            // The template's shape, around a key the builder refuses.
+            (
+                vec![0x00, OP_CHECKPQSIG],
+                Err(BodyParseError::Refused(BodyError::KeySize {
+                    index: 0,
+                    len: 0,
+                    expected: BONSAI_KEY_BYTES,
+                })),
+            ),
         ] {
-            assert_eq!(parse_single_key_body(&body, bonsai()), None, "{body:x?}");
+            assert_eq!(
+                parse_single_key_body(&body, bonsai()),
+                exp_parsed,
+                "{body:x?}"
+            );
         }
+        assert_eq!(
+            parse_single_key_body(&[0x51; MAX_BODY_BYTES + 1], bonsai()),
+            Err(BodyParseError::TooLong {
+                len: MAX_BODY_BYTES + 1
+            })
+        );
     }
 
     /// The bytes ZIP 48 gives for a threshold body of 40-byte keys, `42n + 2` long for a
@@ -459,7 +576,10 @@ mod tests {
                 threshold_body(threshold, &keys, bonsai()).map(|b| b.0),
                 Ok(body.0.clone())
             );
-            assert_eq!(parse_single_key_body(&body.0, bonsai()), None);
+            assert_eq!(
+                parse_single_key_body(&body.0, bonsai()),
+                Err(BodyParseError::NotTemplate)
+            );
         }
     }
 
@@ -611,19 +731,44 @@ mod tests {
         };
         let mut trailing = body.clone();
         trailing.push(0x51);
-        for edited in [
-            one_key,
-            with(threshold, &[0x00]),
-            with(threshold, &[0x54]),
-            with(threshold, &[0x01, 0x02]),
-            with(threshold, &[0x02, 0x02, 0x00]),
-            with(numequal, &[0x9d]),
-            with(BONSAI_KEY_BYTES + 1, &[OP_CHECKPQSIGVERIFY]),
-            with(BONSAI_KEY_BYTES + 1, &[OP_CHECKPQSIGADD]),
-            with(0, &[0x4c, 0x28]),
-            trailing,
+        let not_template = || Err(BodyParseError::NotTemplate);
+        let refused = |error| Err(BodyParseError::Refused(error));
+        for (edited, exp_parsed) in [
+            (one_key, refused(BodyError::TooFewKeys { count: 1 })),
+            (
+                with(threshold, &[0x00]),
+                refused(BodyError::Threshold {
+                    threshold: 0,
+                    keys: 3,
+                }),
+            ),
+            (
+                with(threshold, &[0x54]),
+                refused(BodyError::Threshold {
+                    threshold: 4,
+                    keys: 3,
+                }),
+            ),
+            // A longer push of 2 than `OP_2`, and a longer encoding of the number 2.
+            (with(threshold, &[0x01, 0x02]), not_template()),
+            (with(threshold, &[0x02, 0x02, 0x00]), not_template()),
+            (with(numequal, &[0x9d]), not_template()),
+            (
+                with(BONSAI_KEY_BYTES + 1, &[OP_CHECKPQSIGVERIFY]),
+                not_template(),
+            ),
+            (
+                with(BONSAI_KEY_BYTES + 1, &[OP_CHECKPQSIGADD]),
+                not_template(),
+            ),
+            (with(0, &[0x4c, 0x28]), not_template()),
+            (trailing, not_template()),
         ] {
-            assert_eq!(parse_threshold_body(&edited, bonsai()), None, "{edited:x?}");
+            assert_eq!(
+                parse_threshold_body(&edited, bonsai()),
+                exp_parsed,
+                "{edited:x?}"
+            );
         }
     }
 
@@ -645,23 +790,43 @@ mod tests {
         body
     }
 
-    /// The parser refuses what the builder refuses, however the body was made.
+    /// The parser refuses what the builder refuses, however the body was made, and names the
+    /// builder's reason.
     #[test]
     fn threshold_parsing_applies_the_builder_limits() {
         let many = keys(21, 2);
         let parse = |body: &[u8], key_len| parse_threshold_body(body, sizes(key_len));
-        assert!(parse(&raw_threshold_body(&many, &[0x01, 20]), 2).is_some());
-        assert_eq!(parse(&raw_threshold_body(&many, &[0x01, 21]), 2), None);
+        let refused = |error| Err(BodyParseError::Refused(error));
+        assert!(parse(&raw_threshold_body(&many, &[0x01, 20]), 2).is_ok());
+        assert_eq!(
+            parse(&raw_threshold_body(&many, &[0x01, 21]), 2),
+            refused(BodyError::Threshold {
+                threshold: 21,
+                keys: 21
+            })
+        );
         let ops = raw_threshold_body(&keys(200, 2), &[0x51]);
-        assert!(parse(&ops, 2).is_some());
-        assert_eq!(parse(&raw_threshold_body(&keys(201, 2), &[0x51]), 2), None);
+        assert!(parse(&ops, 2).is_ok());
+        assert_eq!(
+            parse(&raw_threshold_body(&keys(201, 2), &[0x51]), 2),
+            refused(BodyError::TooManyKeys { count: 201 })
+        );
         // Twenty keys of 75 bytes come to 1,542 bytes, and 135 of them to 10,397.
         let long = raw_threshold_body(&keys(135, 75), &[0x51]);
-        assert!(long.len() > MAX_BODY_BYTES);
-        assert_eq!(parse(&long, 75), None);
-        assert!(parse(&raw_threshold_body(&keys(20, 75), &[0x51]), 75).is_some());
+        assert_eq!(
+            parse(&long, 75),
+            Err(BodyParseError::TooLong { len: long.len() })
+        );
+        assert!(parse(&raw_threshold_body(&keys(20, 75), &[0x51]), 75).is_ok());
         // A key of another size than the scheme's, which no spend could check.
-        assert_eq!(parse(&raw_threshold_body(&keys(3, 75), &[0x51]), 74), None);
+        assert_eq!(
+            parse(&raw_threshold_body(&keys(3, 75), &[0x51]), 74),
+            refused(BodyError::KeySize {
+                index: 0,
+                len: 75,
+                expected: 74
+            })
+        );
     }
 
     /// A key of any other size than the scheme's is refused, by the builders and the parsers:
@@ -682,15 +847,17 @@ mod tests {
                 expected: BONSAI_KEY_BYTES,
             });
             assert_eq!(single_key_body(&key, bonsai()).err(), expected);
+            let exp_parsed = Err(BodyParseError::Refused(expected.clone().unwrap()));
             let built = single_key_body(&key, sizes(len)).unwrap().0;
-            assert_eq!(parse_single_key_body(&built, bonsai()), None);
+            assert_eq!(parse_single_key_body(&built, bonsai()), exp_parsed);
 
             let pair = [&key[..], &[1; BONSAI_KEY_BYTES]];
             assert_eq!(threshold_body(1, &pair, bonsai()).err(), expected);
-            let built = threshold_body(1, &pair, sizes(len))
-                .map(|body| body.0)
-                .unwrap_or_default();
-            assert_eq!(parse_threshold_body(&built, bonsai()), None);
+            let built = threshold_body(1, [&key, &key], sizes(len)).unwrap().0;
+            assert_eq!(
+                parse_threshold_body(&built, bonsai()).err(),
+                exp_parsed.err()
+            );
         }
     }
 
@@ -702,13 +869,23 @@ mod tests {
         let body = single_key_body(&key, bonsai()).unwrap().0;
         let threshold = threshold_body(1, [key, key], bonsai()).unwrap().0;
         let too_long = SchemeSizes::new(BONSAI_KEY_BYTES, MAX_ARGUMENT_BYTES + 1).unwrap();
-        let expected = Some(BodyError::SignatureSize {
+        let expected = BodyError::SignatureSize {
             len: MAX_ARGUMENT_BYTES + 1,
-        });
-        assert_eq!(single_key_body(&key, too_long).err(), expected);
-        assert_eq!(threshold_body(1, [key, key], too_long).err(), expected);
-        assert_eq!(parse_single_key_body(&body, too_long), None);
-        assert_eq!(parse_threshold_body(&threshold, too_long), None);
+        };
+        assert_eq!(
+            single_key_body(&key, too_long).err(),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            threshold_body(1, [key, key], too_long).err(),
+            Some(expected.clone())
+        );
+        let exp_parsed = Err(BodyParseError::Refused(expected));
+        assert_eq!(parse_single_key_body(&body, too_long), exp_parsed);
+        assert_eq!(
+            parse_threshold_body(&threshold, too_long).err(),
+            exp_parsed.err()
+        );
     }
 
     /// A checker that accepts every signature of the scheme's size.
