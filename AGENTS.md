@@ -185,7 +185,7 @@ These are the commands CI runs (`.github/workflows/ci.yml`), from the repository
 cargo check
 cargo test
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo package
 ```
 
@@ -271,7 +271,7 @@ new rustdoc warnings.
 ## Before You Call a Change Done
 
 1. `cargo fmt --all -- --check`
-2. `cargo clippy --all-targets --all-features -- -D warnings`
+2. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 3. `cargo test`, `cargo test --all-features`, `cargo test --no-default-features`
 4. `cargo package`
 5. For changes to evaluation or parsing: a short fuzz run, and a statement of why the change
