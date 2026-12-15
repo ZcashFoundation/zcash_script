@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+## [0.7.1] - 2026-12-15
+
 ### Added
 
 - `pq::CheckOpcode`, which names the PQ check opcodes, with conversions to and from their bytes and
@@ -327,7 +329,8 @@ This is a significant change, with a new Rust API that isn’t made to be swappa
 - Updated `bindgen` to a non yanked version
 
 <!-- next-url -->
-[Unreleased]: https://github.com/ZcashFoundation/zcash_script/compare/zcash_script-v0.7.0...HEAD
+[Unreleased]: https://github.com/ZcashFoundation/zcash_script/compare/zcash_script-v0.7.1...HEAD
+[0.7.1]: https://github.com/ZcashFoundation/zcash_script/compare/zcash_script-v0.7.0...zcash_script-v0.7.1
 [0.7.0]: https://github.com/ZcashFoundation/zcash_script/compare/zcash_script-v0.6.1...zcash_script-v0.7.0
 [0.6.1]: https://github.com/ZcashFoundation/zcash_script/compare/zcash_script-v0.6.0...zcash_script-v0.6.1
 [0.6.0]: https://github.com/ZcashFoundation/zcash_script/compare/zcash_script-v0.5.2...zcash_script-v0.6.0
