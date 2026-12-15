@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pq::Push`, one item of a PQ input script, which may exceed the 520-byte limit of
   `opcode::PushValue`, with its shortest encoding and a decoder, and `Push::encoded_len_of`, the
   length of the shortest push of an item, which is `const` and needs no `Push`.
-- `pq::InputScript`, an owned PQ input script built from its arguments and body, and
+- `pq::InputScript`, an owned PQ input script built from its arguments and body, with
+  `InputScript::encode`, which encodes one from borrowed arguments and body, and
   `pq::InputScriptError`.
 - `pq::PushError`, which `pq::Push::new` returns.
 - `pq::single_key_body` and `pq::threshold_body`, which build the single-key body of ZIP 273 and a

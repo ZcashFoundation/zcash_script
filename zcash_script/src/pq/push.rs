@@ -147,16 +147,54 @@ impl Push {
 
     /// Appends the push's encoding to `script`.
     pub fn write_to(&self, script: &mut Vec<u8>) {
-        // The crate's encoder handles every item a legacy script can push. Only a longer one
-        // is written here, and it takes `OP_PUSHDATA2`.
-        match pv::push_value(&self.0) {
-            Some(push) => script.extend(Vec::<u8>::from(&Opcode::PushValue(push))),
-            None => {
-                let len = u16::try_from(self.0.len()).expect("`Push::MAX_SIZE` fits a `u16`");
-                script.push(OP_PUSHDATA2);
-                script.extend_from_slice(&len.to_le_bytes());
-                script.extend_from_slice(&self.0);
-            }
+        write_item(&self.0, script)
+    }
+}
+
+/// Appends the shortest push of `item`, which is at most [`Push::MAX_SIZE`] bytes, to `script`.
+fn write_item(item: &[u8], script: &mut Vec<u8>) {
+    // The crate's encoder handles every item a legacy script can push. Only a longer one is
+    // written here, and it takes `OP_PUSHDATA2`.
+    match pv::push_value(item) {
+        Some(push) => script.extend(Vec::<u8>::from(&Opcode::PushValue(push))),
+        None => {
+            let len = u16::try_from(item.len()).expect("`Push::MAX_SIZE` fits a `u16`");
+            script.push(OP_PUSHDATA2);
+            script.extend_from_slice(&len.to_le_bytes());
+            script.extend_from_slice(item);
+        }
+    }
+}
+
+/// The length of the input script that pushes `arguments`, then `body`, if it is within every
+/// limit of [`InputScript::new`].
+fn checked_len<A: AsRef<[u8]>>(arguments: &[A], body: &[u8]) -> Result<usize, InputScriptError> {
+    let count = arguments.len() + 1;
+    if count > MAX_INPUT_PUSHES {
+        Err(InputScriptError::TooManyPushes { count })
+    } else if let Some((index, argument)) = arguments
+        .iter()
+        .map(AsRef::as_ref)
+        .enumerate()
+        .find(|(_, argument)| argument.len() > MAX_ARGUMENT_BYTES)
+    {
+        Err(InputScriptError::ArgumentTooLong {
+            index,
+            len: argument.len(),
+        })
+    } else if body.len() > MAX_BODY_BYTES {
+        Err(InputScriptError::BodyTooLong { len: body.len() })
+    } else {
+        let len = arguments
+            .iter()
+            .map(AsRef::as_ref)
+            .chain([body])
+            .map(Push::encoded_len_of)
+            .sum();
+        if len > MAX_INPUT_SCRIPT_BYTES {
+            Err(InputScriptError::TooLong { len })
+        } else {
+            Ok(len)
         }
     }
 }
@@ -193,31 +231,33 @@ impl InputScript {
     /// - [`InputScriptError::TooLong`] if the script would be longer than
     ///   [`MAX_INPUT_SCRIPT_BYTES`].
     pub fn new(arguments: Vec<Vec<u8>>, body: script::Code) -> Result<Self, InputScriptError> {
-        let count = arguments.len() + 1;
-        if count > MAX_INPUT_PUSHES {
-            Err(InputScriptError::TooManyPushes { count })
-        } else if let Some((index, argument)) = arguments
-            .iter()
-            .enumerate()
-            .find(|(_, argument)| argument.len() > MAX_ARGUMENT_BYTES)
-        {
-            Err(InputScriptError::ArgumentTooLong {
-                index,
-                len: argument.len(),
-            })
-        } else if body.0.len() > MAX_BODY_BYTES {
-            Err(InputScriptError::BodyTooLong { len: body.0.len() })
-        } else {
-            // The checks above keep every item within `Push::MAX_SIZE`.
-            let script = Self {
-                arguments: arguments.into_iter().map(Push).collect(),
-                body: Push(body.0),
-            };
-            match script.encoded_len() {
-                len if len > MAX_INPUT_SCRIPT_BYTES => Err(InputScriptError::TooLong { len }),
-                _ => Ok(script),
+        // The checks keep every item within `Push::MAX_SIZE`.
+        checked_len(&arguments, &body.0).map(|_| Self {
+            arguments: arguments.into_iter().map(Push).collect(),
+            body: Push(body.0),
+        })
+    }
+
+    /// The encoding of the input script that supplies `arguments`, in order, and reveals
+    /// `body`, without a length prefix.
+    ///
+    /// It is [`InputScript::to_bytes`] of [`InputScript::new`] of the same arguments and body,
+    /// but it borrows them, and copies each only into the encoding.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`InputScript::new`].
+    pub fn encode<A: AsRef<[u8]>>(
+        arguments: &[A],
+        body: &script::Code,
+    ) -> Result<Vec<u8>, InputScriptError> {
+        checked_len(arguments, &body.0).map(|len| {
+            let mut script = Vec::with_capacity(len);
+            for item in arguments.iter().map(AsRef::as_ref).chain([&body.0[..]]) {
+                write_item(item, &mut script);
             }
-        }
+            script
+        })
     }
 
     /// Reads an input script, applying the rules of [`SpendingInput::scan`] and the limit of
@@ -407,8 +447,15 @@ mod tests {
 
     #[test]
     fn input_scripts_are_bounded() {
+        // Every case checks that `encode` agrees with `new`, then `to_bytes`.
         let new = |arguments: Vec<Vec<u8>>, body_len: usize| {
-            InputScript::new(arguments, script::Code(vec![0x51; body_len]))
+            let body = script::Code(vec![0x51; body_len]);
+            let script = InputScript::new(arguments.clone(), body.clone());
+            assert_eq!(
+                InputScript::encode(&arguments, &body),
+                script.as_ref().map(InputScript::to_bytes).map_err(|e| *e)
+            );
+            script
         };
         assert!(new(vec![vec![]; MAX_INPUT_PUSHES - 1], 1).is_ok());
         assert_eq!(
