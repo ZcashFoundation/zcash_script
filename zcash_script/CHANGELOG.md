@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- `pq::CheckOpcode`, which names the PQ check opcodes, with conversions to and from their bytes and
+  their `PossiblyBad` opcodes.
+- `pq::MAX_INPUT_PUSHES`, the most items a PQ input script may push.
+- `pq::Push` and `pq::PushError`, one item of a PQ input script, which may exceed the 520-byte limit
+  of `opcode::PushValue`.
+- `pq::InputScript` and `pq::InputScriptError`, an owned PQ input script.
+- `pq::single_key_body` and `pq::threshold_body`, which build the standard PQ bodies for a scheme's
+  `pq::SchemeSizes`, and `pq::parse_single_key_body` and `pq::parse_threshold_body`, which read
+  them back. Also `pq::BodyError`, `pq::BodyParseError`, and `pq::ThresholdBody`.
+- `pq::SchemeSizes::new`.
+
 ## [0.7.0] - 2026-12-14
 
 This section replaces the one for 0.7.0-pre.0; the library code has not changed since then.

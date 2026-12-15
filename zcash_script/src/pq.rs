@@ -99,7 +99,7 @@
 //!    anything that is not a push in its shortest encoding.
 //! 2. The shared parser decodes each opcode of the script, and
 //!    `PqInstruction::from_parsed_opcode` gives it its PQ meaning: the unknown bytes `0xba`
-//!    to `0xbc` become PQ checks (`PqCheckOpcode`), the legacy signature checks, the
+//!    to `0xbc` become PQ checks ([`CheckOpcode`]), the legacy signature checks, the
 //!    160-bit hashes and the copy opcodes other than `DUP` and `IFDUP` are refused
 //!    (`reject_legacy_signature_checks`, `reject_160_bit_hashes`, `reject_copy_opcodes`),
 //!    and every other opcode keeps its legacy meaning.
@@ -119,6 +119,15 @@ use crate::{
     opcode::{self, Bad, Control, Operation, PossiblyBad},
     script, signature, Opcode,
 };
+
+mod body;
+mod push;
+
+pub use body::{
+    parse_single_key_body, parse_threshold_body, single_key_body, threshold_body, BodyError,
+    BodyParseError, ThresholdBody,
+};
+pub use push::{InputScript, InputScriptError, Push, PushError};
 
 /// `OP_CHECKPQSIG` `(sig pubkey -- bool)`: checks a PQ signature, pushing whether it signed.
 ///
@@ -160,6 +169,9 @@ const MAX_OPERAND_BYTES: usize = opcode::push_value::LargeValue::MAX_SIZE;
 pub const MAX_BODY_BYTES: usize = script::Code::MAX_SIZE;
 /// The most checks with a non-empty signature one input may run, whatever its size.
 pub const MAX_INPUT_CHECKS: usize = 20;
+/// The most items an input script may push, its body included: the stack-depth limit that
+/// legacy scripts share.
+pub const MAX_INPUT_PUSHES: usize = interpreter::MAX_STACK_DEPTH;
 
 /// The legacy flags a PQ script runs under, the same for every spend. Locktimes have to mean
 /// what they say, and numbers and the script's own pushes have one encoding each. Every other
@@ -208,6 +220,22 @@ pub struct SchemeSizes {
     /// `SignatureBytes`: the size of a signature. It is also what each check costs in the
     /// input's bytes.
     pub signature_bytes: NonZeroUsize,
+}
+
+impl SchemeSizes {
+    /// The sizes of a scheme whose keys are `public_key_bytes` long and whose signatures are
+    /// `signature_bytes` long, or `None` if `signature_bytes` is 0.
+    ///
+    /// It is `const`, so a scheme can name its sizes in a constant.
+    pub const fn new(public_key_bytes: usize, signature_bytes: usize) -> Option<Self> {
+        match NonZeroUsize::new(signature_bytes) {
+            Some(signature_bytes) => Some(Self {
+                public_key_bytes,
+                signature_bytes,
+            }),
+            None => None,
+        }
+    }
 }
 
 /// Checks the signatures and absolute locktimes of a PQ spend.
@@ -367,8 +395,13 @@ impl interpreter::SignatureChecker for BudgetedChecker<'_> {
 }
 
 /// One of the three signature-checking opcodes only PQ scripts define, `0xba` to `0xbc`.
+///
+/// The opcode tables don't include these, so the shared parser decodes each as
+/// [`Bad::Unknown`] holding its byte, in a PQ script as in a legacy one. This type names them:
+/// [`CheckOpcode::from_opcode`] recognizes one among parsed opcodes, and
+/// `PossiblyBad::from` gives the opcode to build a [`script::Component`] with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PqCheckOpcode {
+pub enum CheckOpcode {
     /// [`OP_CHECKPQSIG`].
     Sig,
     /// [`OP_CHECKPQSIGVERIFY`].
@@ -377,10 +410,9 @@ enum PqCheckOpcode {
     SigAdd,
 }
 
-impl PqCheckOpcode {
-    /// The PQ check opcode `byte` encodes, if any. The shared parser decodes these
-    /// bytes as unknown opcodes, since no legacy script defines them.
-    fn from_byte(byte: u8) -> Option<Self> {
+impl CheckOpcode {
+    /// The PQ check opcode `byte` encodes, if any.
+    pub fn from_byte(byte: u8) -> Option<Self> {
         match byte {
             OP_CHECKPQSIG => Some(Self::Sig),
             OP_CHECKPQSIGVERIFY => Some(Self::SigVerify),
@@ -389,7 +421,17 @@ impl PqCheckOpcode {
         }
     }
 
-    fn byte(self) -> u8 {
+    /// The PQ check opcode a parsed opcode is, if any: the [`Bad::Unknown`] opcode holding
+    /// its byte.
+    pub fn from_opcode(op: &PossiblyBad) -> Option<Self> {
+        match op {
+            PossiblyBad::Bad(Bad::Unknown(byte)) => Self::from_byte(*byte),
+            _ => None,
+        }
+    }
+
+    /// The opcode's byte.
+    pub fn byte(self) -> u8 {
         match self {
             Self::Sig => OP_CHECKPQSIG,
             Self::SigVerify => OP_CHECKPQSIGVERIFY,
@@ -449,7 +491,7 @@ enum PqInstruction<'a> {
     /// An opcode a PQ script shares with legacy scripts, run with its legacy meaning.
     SharedOpcode(PossiblyBad),
     /// A PQ signature check, charged to and checked by the spend's checker.
-    PqCheck(PqCheckOpcode, &'a BudgetedChecker<'a>),
+    PqCheck(CheckOpcode, &'a BudgetedChecker<'a>),
 }
 
 impl<'a> PqInstruction<'a> {
@@ -463,12 +505,9 @@ impl<'a> PqInstruction<'a> {
         op: PossiblyBad,
         checker: &'a BudgetedChecker<'a>,
     ) -> Result<Self, script::Error> {
-        match op {
-            PossiblyBad::Bad(Bad::Unknown(byte)) => match PqCheckOpcode::from_byte(byte) {
-                Some(check) => Ok(Self::PqCheck(check, checker)),
-                None => Ok(Self::SharedOpcode(op)),
-            },
-            op => reject_refused_opcodes(op).map(Self::SharedOpcode),
+        match CheckOpcode::from_opcode(&op) {
+            Some(check) => Ok(Self::PqCheck(check, checker)),
+            None => reject_refused_opcodes(op).map(Self::SharedOpcode),
         }
     }
 }
@@ -732,11 +771,24 @@ fn reject_non_minimal_if_argument(state: &interpreter::State) -> Result<(), inte
     Ok(())
 }
 
+impl From<CheckOpcode> for u8 {
+    fn from(check: CheckOpcode) -> Self {
+        check.byte()
+    }
+}
+
+/// The opcode as the shared parser decodes it, [`Bad::Unknown`] holding its byte.
+impl From<CheckOpcode> for PossiblyBad {
+    fn from(check: CheckOpcode) -> Self {
+        PossiblyBad::Bad(Bad::Unknown(check.byte()))
+    }
+}
+
 impl From<PqInstruction<'_>> for PossiblyBad {
     fn from(instruction: PqInstruction<'_>) -> Self {
         match instruction {
             PqInstruction::SharedOpcode(op) => op,
-            PqInstruction::PqCheck(check, _) => PossiblyBad::Bad(Bad::Unknown(check.byte())),
+            PqInstruction::PqCheck(check, _) => check.into(),
         }
     }
 }
@@ -801,11 +853,7 @@ fn signature_check_count(program: &script::Code) -> u32 {
     let mut count = 0;
     for instruction in program.parse() {
         match instruction {
-            Ok(PossiblyBad::Bad(Bad::Unknown(byte)))
-                if PqCheckOpcode::from_byte(byte).is_some() =>
-            {
-                count += 1
-            }
+            Ok(op) if CheckOpcode::from_opcode(&op).is_some() => count += 1,
             Ok(_) | Err(opcode::Error::Disabled(_) | opcode::Error::PushSize(_)) => {}
             Err(opcode::Error::Read { .. }) => break,
         }
@@ -888,7 +936,7 @@ fn is_minimal_push(opcode: u8, value: &[u8]) -> bool {
 /// starts from.
 ///
 /// The input must be push-only, each push in its shortest encoding and at most
-/// [`MAX_ARGUMENT_BYTES`], and it may push at most the shared stack-depth limit of items.
+/// [`MAX_ARGUMENT_BYTES`], and it may push at most [`MAX_INPUT_PUSHES`] items.
 fn parse_input_stack(mut bytes: &[u8]) -> Result<Stack<Vec<u8>>, Error> {
     if bytes.len() > MAX_INPUT_SCRIPT_BYTES {
         return Err(Error::InputSize);
@@ -897,7 +945,7 @@ fn parse_input_stack(mut bytes: &[u8]) -> Result<Stack<Vec<u8>>, Error> {
     while !bytes.is_empty() {
         let (value, rest) = read_push(bytes, MAX_ARGUMENT_BYTES)?;
         bytes = rest;
-        if stack.len() == interpreter::MAX_STACK_DEPTH {
+        if stack.len() == MAX_INPUT_PUSHES {
             return Err(
                 script::Error::Interpreter(None, interpreter::Error::StackSize(None)).into(),
             );
@@ -924,8 +972,8 @@ impl<'a> SpendingInput<'a> {
     /// Locates the final pushed value without executing any input instructions.
     ///
     /// Checks only what is cheap, so a caller can run it before hashing the script: the
-    /// input fits [`MAX_INPUT_SCRIPT_BYTES`], every push is minimal, there are at most the shared
-    /// stack-depth limit of pushes, the script's own included, and the script fits
+    /// input fits [`MAX_INPUT_SCRIPT_BYTES`], every push is minimal, there are at most
+    /// [`MAX_INPUT_PUSHES`] pushes, the script's own included, and the script fits
     /// [`MAX_BODY_BYTES`]. A push here may be as long as the input, because the script can
     /// be longer than [`MAX_ARGUMENT_BYTES`]; [`eval_script`] applies that bound to the arguments.
     pub fn scan(input: &'a [u8]) -> Result<Self, Error> {
@@ -936,7 +984,7 @@ impl<'a> SpendingInput<'a> {
         let mut last = None;
         let mut pushes = 0;
         while !remaining.is_empty() {
-            if pushes == interpreter::MAX_STACK_DEPTH {
+            if pushes == MAX_INPUT_PUSHES {
                 return Err(
                     script::Error::Interpreter(None, interpreter::Error::StackSize(None)).into(),
                 );
@@ -1111,6 +1159,12 @@ mod tests {
         public_key_bytes: 0,
         signature_bytes: NonZeroUsize::MIN,
     };
+
+    #[test]
+    fn scheme_sizes_refuse_empty_signatures() {
+        assert_eq!(SchemeSizes::new(0, 1), Some(SIZES));
+        assert_eq!(SchemeSizes::new(40, 0), None);
+    }
 
     /// The shortest push of a `length`-byte payload of `0x01` bytes.
     fn push_len(length: usize) -> Vec<u8> {
@@ -1843,5 +1897,28 @@ mod tests {
             error(&[], &[0x4c, 0x01, 0x20, 0x75, 0x51]),
             Some(interpreter::Error::MinimalData)
         );
+    }
+
+    /// The three PQ check opcodes round-trip through their bytes and their parsed opcodes,
+    /// which the shared parser still decodes as unknown, and no neighboring byte is one.
+    #[test]
+    fn check_opcodes_name_their_bytes() {
+        for (check, byte) in [
+            (CheckOpcode::Sig, OP_CHECKPQSIG),
+            (CheckOpcode::SigVerify, OP_CHECKPQSIGVERIFY),
+            (CheckOpcode::SigAdd, OP_CHECKPQSIGADD),
+        ] {
+            assert_eq!(u8::from(check), byte);
+            assert_eq!(CheckOpcode::from_byte(byte), Some(check));
+            let parsed = script::Code(vec![byte]).parse().next().unwrap().unwrap();
+            assert_eq!(parsed, PossiblyBad::Bad(Bad::Unknown(byte)));
+            assert_eq!(PossiblyBad::from(check), parsed);
+            assert_eq!(CheckOpcode::from_opcode(&parsed), Some(check));
+        }
+        for byte in [OP_CHECKPQSIG - 1, OP_CHECKPQSIGADD + 1] {
+            assert_eq!(CheckOpcode::from_byte(byte), None);
+            let parsed = script::Code(vec![byte]).parse().next().unwrap().unwrap();
+            assert_eq!(CheckOpcode::from_opcode(&parsed), None);
+        }
     }
 }
