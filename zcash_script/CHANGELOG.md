@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+- `pq::CheckOpcode`, which names the PQ check opcodes `OP_CHECKPQSIG`, `OP_CHECKPQSIGVERIFY` and
+  `OP_CHECKPQSIGADD`, with conversions to and from their bytes and the `PossiblyBad` opcodes the
+  parser decodes them as.
+- `pq::MAX_INPUT_PUSHES`, the most items a PQ input script may push.
+- `pq::Push`, one item of a PQ input script, which may exceed the 520-byte limit of
+  `opcode::PushValue`, with its shortest encoding and a decoder.
+- `pq::InputScript`, an owned PQ input script built from its arguments and body, and
+  `pq::InputScriptError`.
+- `pq::single_key_body` and `pq::threshold_body`, which build the single-key body of ZIP 273 and a
+  threshold body from keys given as bytes and the scheme's `pq::SchemeSizes`, and
+  `pq::parse_single_key_body` and `pq::parse_threshold_body`, which read them back. They refuse a
+  key of another size than the scheme's, which no spend could check, so that every body they
+  accept can be spent. A threshold body is ZIP 48 Revision 1's only when
+  its keys are distinct and sorted, which these leave to the caller. Also `pq::BodyError` and
+  `pq::ThresholdBody`, whose `to_body` builds the body back.
+
 ## [0.7.0] - 2026-12-14
 
 This section replaces the one for 0.7.0-pre.0; the library code has not changed since then.
