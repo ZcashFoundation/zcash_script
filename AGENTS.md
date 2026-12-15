@@ -39,33 +39,102 @@ remains in the Git history.
   lets someone other than the intended party spend, is a security bug (see the 0.6.1 and 0.7.0
   `Security` and `Fixed` entries).
 
-## The Model to Preserve
+## The Mathematical Model to Preserve
 
-Keep these structural facts true. A change that breaks one is a behaviour change, even if the
-tests still pass.
+The interpreter has a small algebraic structure, and the structure is the specification: each law
+below is a property a refactor must keep, and a test worth writing. A change that breaks one is a
+behaviour change even if every existing test passes. Read this before changing `script/`,
+`opcode/`, `interpreter.rs`, or `pq.rs`. Points marked "(our framing)" are interpretation; the rest
+is checked against the code.
 
-- **A script is a word over opcodes; evaluation is a fold.** `script::iter::eval` is a `try_fold`
-  of per-opcode step functions `State -> Result<State, Error>`. Evaluating a concatenation is
-  evaluating the parts in sequence, threading the whole `State` (both stacks, the condition
-  stack `vexec`, and the operation count). Keep every opcode a pure step on `State`.
-- **There are no jumps or loops.** Each opcode is visited once, left to right, so evaluation always
-  terminates, in time bounded by the script size (`script::Code::MAX_SIZE`, 10,000 bytes), with at
-  most 201 counted operations and 1,000 stack items (`interpreter.rs`). Do not add an opcode or
-  helper that revisits earlier opcodes.
-- **Conditionals are a stack of booleans, not a tree.** `IF`/`NOTIF` push onto `vexec`, `ELSE`
-  negates its top, `ENDIF` pops it; a script ends with `vexec` empty or fails with
-  `UnclosedConditional`. Control opcodes run even in a branch that does not execute.
-- **The script sig and the script pubkey are evaluated separately.** `eval_script` runs the sig
-  from an empty stack, then runs the pubkey from a fresh `State` that keeps only the resulting
-  stack. Never evaluate the two as one concatenated script; conditionals and the operation count
-  must not carry across.
-- **Opcode types form a refinement chain.** `Component<PushValue>` (sig),
-  `Component<Opcode>` (authored pubkey or redeem script), and `Component<PossiblyBad>` (anything
-  read from the chain). `weaken` is total; `refine` is partial, and `refine` after `weaken` must
-  return the original. Chain data is evaluated as `PossiblyBad`, so an unknown opcode fails only if
-  it is reached, as in zcashd; the stricter types are for scripts this crate builds.
-- **The stack-effect notation in `pattern.rs` is a type system for scripts.** When you add or
-  change a builder, write its effect in that notation and check that concatenated pieces compose.
+### Evaluation is a fold, so a script is a homomorphism
+
+- **Carrier.** A script is a finite word over opcodes. Words form the free monoid under
+  concatenation, with the empty script as identity.
+- **Steps.** Fix the environment: the flags, the script being run (`script_code`), and the
+  signature checker. Each opcode then denotes one step `State -> Result<State, Error>`, where
+  `State` holds the main stack, the alt stack, the condition stack `vexec`, and the operation
+  count (`interpreter.rs`).
+- **The fold.** `script::iter::eval` is a `try_fold` of those steps. Steps compose by Kleisli
+  composition in `Result`: run the first, and run the second only if the first succeeded. That
+  composition is associative with `Ok` as identity. So evaluation is the monoid homomorphism that
+  the free monoid's universal property gives from the per-opcode steps:
+  `eval(u ++ v) = eval(u)` then `eval(v)`, and the empty script changes nothing.
+- **What this buys.** An opcode's meaning lives entirely in its step. To change what one opcode
+  does, change its step; a change to the loop in `iter.rs` changes every script. The first failing
+  step decides the error, and the error is API.
+- **Where the law stops.** `script_code` is the whole program, and signature hashes cover it, so
+  the law holds for the opcodes of one program, not for gluing two programs together. Outside the
+  fold sit two boundary checks: the stack-byte limit before the first step (PQ only), and the
+  check that `vexec` is empty at the end (`UnclosedConditional`).
+- **Totality.** The word is finite and there are no jumps or loops, so every evaluation terminates.
+  It is bounded by `script::Code::MAX_SIZE` (10,000 bytes), 201 counted operations
+  (`MAX_OP_COUNT`), and 1,000 stack items (`MAX_STACK_DEPTH`). Two stacks with unbounded control
+  could compute anything; straight-line control is what keeps this a bounded fold (our framing).
+  Never add an opcode or helper that revisits earlier opcodes.
+
+### Three folds, deliberately not one
+
+- `eval_script` runs the sig from an empty stack, then the pubkey from a fresh
+  `State::initial(stack)`. Only the main stack crosses; the alt stack, `vexec`, and the operation
+  count start over. For P2SH, the redeem script is a third fold, over the sig's stack with its top
+  item (the redeem script itself) removed, not over the pubkey's output.
+- This breaks the homomorphism on purpose. Bitcoin before 0.3.5 let the sig affect how the pubkey
+  ran, and an `OP_RETURN` in a sig could make any output spendable (CVE-2010-5141); the fix runs
+  the two separately, sharing only the stack. Never evaluate a sig and a pubkey as one script.
+
+### Conditionals are a stack in the Boolean meet
+
+- `vexec` is a stack of Booleans. An opcode executes only if every entry is true: `should_exec` is
+  the conjunction of the stack. `IF`/`NOTIF` push (false, without popping, inside a skipped
+  branch), `ELSE` negates the top, `ENDIF` pops.
+- So `IF`/`NOTIF` ... `ENDIF` must nest like balanced brackets, while `ELSE` may appear any number
+  of times and toggles each time. That is zcashd's behaviour; keep it.
+- Control opcodes run inside skipped branches, operations there still count toward the 201, and
+  parsing errors (disabled opcodes, oversized pushes) fail wherever they are, executed or not.
+- `pq::check_body` uses this: it runs a body under one outer false condition, so nothing executes
+  and exactly the rules that do not depend on the stack are checked. It is an abstract
+  interpretation whose domain forgets the stack (our framing). Because one evaluator decides both
+  the static check and the real spend, they cannot drift apart.
+
+### The opcode types form a refinement chain
+
+- `Component<PushValue>` (a sig), `Component<Opcode>` (an authored pubkey or redeem script), and
+  `Component<PossiblyBad>` (anything read from the chain). `weaken` is total; `refine` is partial.
+- Law: `refine` after `weaken` returns the original. `weaken` is a section and `refine` its
+  retraction, so each stricter type embeds in the looser one (our framing). Untested; a property
+  test is welcome.
+- Chain data is evaluated as `PossiblyBad`, so an unknown opcode fails only if it is reached, as in
+  zcashd. Parsing a whole script first and then evaluating gives the same results as the
+  interleaved parse-and-run of `Code::eval`, but not the same errors (see `script::FromChain`).
+  Since errors are API, use the interleaved form wherever zcashd does.
+
+### Encodings are section and retraction, and must be canonical
+
+- An encoder and its decoder obey two laws. `decode(encode(x)) == x` says no information is lost.
+  `decode(b) == Ok(x)` implies `encode(x) == b` says the decoder accepts only the encoder's
+  image: one value, one encoding. The second law is the one that prevents malleability, because a
+  value with two encodings has two hashes.
+- The `OP_PUSHDATA` length bug fixed in 0.6.1 broke the first law. Legacy chain data may hold
+  non-minimal pushes, so a script read from the chain must serialize back to its exact bytes.
+- PQ input scripts and bodies (ZIP 273) accept only the shortest push encoding, so both laws hold
+  there. Test both directions; a round trip from built values alone never exercises the second.
+
+### Quantifier shape decides how to test
+
+- A law over every input (a round trip, `refine` after `weaken`, a builder's output evaluating to
+  true with the right witness) is checkable on one sample: test it over many generated or
+  enumerated inputs. `pq/check_tests.rs` enumerates small inputs exhaustively.
+- A claim over every possible spend ("no spend can satisfy this body", "this output is
+  unspendable") cannot be sampled. Give the argument instead, in the doc comment: for example, a
+  threshold above `pq::MAX_INPUT_CHECKS` is refused because a satisfying spend would need more
+  signature checks than one input may run.
+
+### Stack effects compose like types
+
+- `pattern.rs` writes each builder's stack effect as a type, such as `[_] -> [Bool]`. Composing
+  scripts composes their effects, as in concatenative languages such as Forth and Joy (our
+  framing). When you add or change a builder, write its effect and check that the pieces compose.
 
 ## Repository Layout
 
