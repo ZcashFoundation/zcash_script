@@ -926,12 +926,20 @@ mod tests {
     }
 
     /// The interpreter error a spend of `body` with `arguments` fails with, under Bonsai's sizes.
+    /// Pushes of `items`, each at most [`crate::pq::Push::MAX_SIZE`] bytes.
+    fn pushes(items: Vec<Vec<u8>>) -> Vec<crate::pq::Push> {
+        items
+            .into_iter()
+            .map(|item| crate::pq::Push::new(item).unwrap())
+            .collect()
+    }
+
     fn bonsai_spend_error(
         arguments: Vec<Vec<u8>>,
         body: &script::Code,
     ) -> Option<interpreter::Error> {
         let commitment = script_commitment(&body.0);
-        let input = InputScript::new(arguments, body.clone())
+        let input = InputScript::new(pushes(arguments), body.clone())
             .unwrap()
             .to_bytes();
         match eval_script(
@@ -983,7 +991,9 @@ mod tests {
         let signature = vec![9; MAX_ARGUMENT_BYTES];
         let spend = |arguments: Vec<Vec<u8>>, body: script::Code| {
             let commitment = script_commitment(&body.0);
-            let input = InputScript::new(arguments, body).unwrap().to_bytes();
+            let input = InputScript::new(pushes(arguments), body)
+                .unwrap()
+                .to_bytes();
             eval_script(
                 &SpendingInput::scan(&input).unwrap(),
                 &commitment,

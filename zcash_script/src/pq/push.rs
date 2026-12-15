@@ -99,13 +99,28 @@ impl Push {
         }
     }
 
-    /// Reads one push from the start of `bytes`, returning it and the bytes after it.
+    /// Reads the push of an argument from the start of `bytes`, returning it and the bytes after
+    /// it.
     ///
     /// It applies the rules [`SpendingInput::scan`] applies to each push: the bytes start with
-    /// a push opcode, its item is encoded the shortest way, and it is at most `limit` bytes,
-    /// and never more than [`Push::MAX_SIZE`].
-    pub fn decode(bytes: &[u8], limit: usize) -> Result<(Self, &[u8]), Error> {
-        let limit = limit.min(Self::MAX_SIZE);
+    /// a push opcode, and its item is encoded the shortest way. It also applies the limit of
+    /// [`MAX_ARGUMENT_BYTES`], which a spend otherwise applies only when it runs.
+    pub fn decode_argument(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+        Self::decode(bytes, MAX_ARGUMENT_BYTES)
+    }
+
+    /// Reads the push of a body from the start of `bytes`, returning it and the bytes after it.
+    ///
+    /// It applies the rules [`SpendingInput::scan`] applies to each push: the bytes start with
+    /// a push opcode, its item is encoded the shortest way, and it is at most
+    /// [`MAX_BODY_BYTES`].
+    pub fn decode_body(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+        Self::decode(bytes, MAX_BODY_BYTES)
+    }
+
+    /// Reads one push of at most `limit` bytes, which is at most [`Push::MAX_SIZE`], from the
+    /// start of `bytes`.
+    fn decode(bytes: &[u8], limit: usize) -> Result<(Self, &[u8]), Error> {
         // The reader bounds only the pushes that give a length. `OP_1NEGATE` and `OP_1`
         // through `OP_16` push one byte, which is over a limit of 0.
         read_push(bytes, limit).and_then(|(item, rest)| {
@@ -148,6 +163,12 @@ impl Push {
     /// Appends the push's encoding to `script`.
     pub fn write_to(&self, script: &mut Vec<u8>) {
         write_item(&self.0, script)
+    }
+}
+
+impl AsRef<[u8]> for Push {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -230,10 +251,10 @@ impl InputScript {
     /// - [`InputScriptError::BodyTooLong`] if `body` is longer than [`MAX_BODY_BYTES`].
     /// - [`InputScriptError::TooLong`] if the script would be longer than
     ///   [`MAX_INPUT_SCRIPT_BYTES`].
-    pub fn new(arguments: Vec<Vec<u8>>, body: script::Code) -> Result<Self, InputScriptError> {
-        // The checks keep every item within `Push::MAX_SIZE`.
+    pub fn new(arguments: Vec<Push>, body: script::Code) -> Result<Self, InputScriptError> {
+        // The checks keep the body within `Push::MAX_SIZE`.
         checked_len(&arguments, &body.0).map(|_| Self {
-            arguments: arguments.into_iter().map(Push).collect(),
+            arguments,
             body: Push(body.0),
         })
     }
@@ -365,7 +386,7 @@ mod tests {
             assert_eq!(Push::encoded_len_of(&item), encoded.len());
             assert_eq!(encoded, check_tests::push(&item));
             encoded.push(0x75);
-            let (decoded, rest) = Push::decode(&encoded, Push::MAX_SIZE).unwrap();
+            let (decoded, rest) = Push::decode_body(&encoded).unwrap();
             assert_eq!((decoded, rest), (push, &[0x75][..]));
         }
     }
@@ -395,13 +416,10 @@ mod tests {
         );
         let mut long = Vec::new();
         Push(vec![0; Push::MAX_SIZE + 1]).write_to(&mut long);
-        assert_eq!(Push::decode(&long, usize::MAX), Err(Error::PushSize));
+        assert_eq!(Push::decode_body(&long), Err(Error::PushSize));
         let mut argument = Vec::new();
         Push(vec![0; MAX_ARGUMENT_BYTES + 1]).write_to(&mut argument);
-        assert_eq!(
-            Push::decode(&argument, MAX_ARGUMENT_BYTES),
-            Err(Error::PushSize)
-        );
+        assert_eq!(Push::decode_argument(&argument), Err(Error::PushSize));
         assert_eq!(
             Push::decode(&[0x4c, 0x01, 0x20], 1),
             Err(Error::PushEncoding)
@@ -424,7 +442,8 @@ mod tests {
     /// [`SpendingInput::scan`], and spends a coin committing to its body.
     #[test]
     fn input_scripts_read_back_and_spend() {
-        let script = InputScript::new(vec![vec![7; MAX_ARGUMENT_BYTES]], drop_then_true()).unwrap();
+        let script =
+            InputScript::new(vec![Push(vec![7; MAX_ARGUMENT_BYTES])], drop_then_true()).unwrap();
         let bytes = script.to_bytes();
         assert_eq!(bytes.len(), script.encoded_len());
         assert_eq!(InputScript::parse(&bytes), Ok(script.clone()));
@@ -453,7 +472,8 @@ mod tests {
         // Every case checks that `encode` agrees with `new`, then `to_bytes`.
         let new = |arguments: Vec<Vec<u8>>, body_len: usize| {
             let body = script::Code(vec![0x51; body_len]);
-            let script = InputScript::new(arguments.clone(), body.clone());
+            let script =
+                InputScript::new(arguments.iter().cloned().map(Push).collect(), body.clone());
             assert_eq!(
                 InputScript::encode(&arguments, &body),
                 script.as_ref().map(InputScript::to_bytes).map_err(|e| *e)
