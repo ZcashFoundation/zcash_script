@@ -136,8 +136,9 @@ is checked against the code.
 - `Component<PushValue>` (a sig), `Component<Opcode>` (an authored pubkey or redeem script), and
   `Component<PossiblyBad>` (anything read from the chain). `weaken` is total; `refine` is partial.
 - Law: `refine` after `weaken` returns the original. `weaken` is a section and `refine` its
-  retraction, so each stricter type embeds in the looser one (our framing). Untested; a property
-  test is welcome.
+  retraction, so each stricter type embeds in the looser one (our framing). `script/mod.rs` tests
+  it over drawn scripts (`refine_after_weaken_is_the_identity`), and the converse: `refine`
+  succeeds exactly on the image of `weaken` (`weaken_after_refine_is_the_identity`).
 - Chain data is evaluated as `PossiblyBad`, so an unknown opcode fails only if it is reached, as
   the deployed rules require. Parsing a whole script first and then evaluating gives the same
   results as the interleaved parse-and-run of `Code::eval`, but not the same errors (see
@@ -151,13 +152,17 @@ is checked against the code.
   image: one value, one encoding. The second law is the one that prevents malleability, because a
   value with two encodings has two hashes.
 - The `OP_PUSHDATA` length bug fixed in 0.6.1 broke the first law. Legacy chain data may hold
-  non-minimal pushes, so a script read from the chain must serialize back to its exact bytes.
+  non-minimal pushes, so a script read from the chain must serialize back to its exact bytes
+  (`script/mod.rs`, `chain_scripts_serialize_to_the_bytes_they_were_parsed_from`).
 - A PQ input script (ZIP 273) must spell every push the shortest way, executed or not, so both
   laws hold for input scripts. A PQ body checks that only for the pushes it executes
   (`MinimalData`): a non-minimal push in a branch that does not run is valid
   (`pq/check_tests.rs`, `a_push_must_be_minimal_only_where_it_runs`). Do not tighten that; like
   legacy chain data, a body must keep its exact bytes, which the output commits to.
 - Test both directions; a round trip from built values alone never exercises the second law.
+  The PQ decoders that must be canonical are tested both ways on encodings drawn minimal or
+  not: `Push::decode` and `InputScript::parse` (`pq/push.rs`, `*_accepts_only_canonical_encodings`)
+  and the two template parsers (`pq/body.rs`, `*_accepts_only_what_the_builder_builds`).
 
 ### Quantifier shape decides how to test
 
@@ -254,7 +259,8 @@ new rustdoc warnings.
 - For a law that holds for all inputs (a round trip, `refine` after `weaken`, a builder whose
   output always evaluates to true with the right witness), prefer a test over many generated
   inputs to a single example. The `pq` tests (`pq/check_tests.rs`) show the exhaustive form for
-  small inputs.
+  small inputs. For larger inputs, draw them from the seeded generator in `test_gen.rs` rather
+  than adding a property-testing dependency.
 - Use published vectors (zcashd, ZIPs) as fixed values, and say where they come from.
 - When the fuzzer finds a crash, add the input as a named unit test.
 
