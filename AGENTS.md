@@ -197,6 +197,7 @@ is checked against the code.
   - `pq.rs`, `pq/`: ZIP 273 post-quantum transparent scripts, with the ZIP's vectors.
   - `external/`: code that parallels zcashd outside its script directory (public keys).
   - `test_vectors.rs`: the script test vectors (feature `test-dependencies`).
+  - `test_gen.rs`: `proptest` strategies shared by the tests (test builds only).
 - `fuzz/fuzz_targets/eval.rs`: evaluates arbitrary scripts under arbitrary flags; a panic is a
   failure.
 - `zcash_script/README.md`: the release process (`cargo release`). Follow it; do not restate it.
@@ -258,11 +259,39 @@ new rustdoc warnings.
   result and the expected error.
 - For a law that holds for all inputs (a round trip, `refine` after `weaken`, a builder whose
   output always evaluates to true with the right witness), prefer a test over many generated
-  inputs to a single example. The `pq` tests (`pq/check_tests.rs`) show the exhaustive form for
-  small inputs. For larger inputs, draw them from the seeded generator in `test_gen.rs` rather
-  than adding a property-testing dependency.
+  inputs to a single example. Enumerate a small domain exhaustively, as `pq/check_tests.rs` and
+  the two-byte tests in `script/mod.rs` do; for a larger one, write a `proptest!` test.
 - Use published vectors (zcashd, ZIPs) as fixed values, and say where they come from.
 - When the fuzzer finds a crash, add the input as a named unit test.
+
+### Property Tests
+
+These follow the conventions of `zcash/librustzcash`, so that a test reads the same in both.
+
+- **Take every input from a strategy, as a named argument of the test.** Draw the values the
+  assertion does not depend on too, instead of fixing them. Use a fixed value only when the test
+  is about it: a boundary, a published vector, or a past counterexample, named for why it was
+  chosen.
+- **Name strategies with an `arb_` prefix** (`arb_item`, `arb_push_value`, `arb_pushed`), and
+  name each expected value, the values asserted at the end, with an `exp_` prefix (`exp_bytes`,
+  `exp_parsed`). A value drawn to break a precondition is named for its role instead:
+  `wrong_*`, `invalid_*`, `rejected_*`, `conflicting_*`, `stale_*` (`wrong_check`,
+  `invalid_suffix`). If every input carries `exp_`, the prefix no longer says what is checked.
+- **Put the precondition in the strategy, not in the body.** Build valid values rather than
+  filtering them with `prop_assume!` or `if let Ok(..)`: a test whose inputs mostly fail the
+  precondition checks rejection, not the law. To test the rejection side of a decoder, draw
+  invalid inputs on purpose, such as every encoding of an item and not only the shortest, and
+  assert exactly which ones it accepts.
+- **A strategy lives with the type it generates**, in that module's tests (`arb_push_value` in
+  `script/mod.rs`). Strategies several modules share, for items to push and the ways to push
+  them, are in `test_gen.rs`. Search for an existing strategy before writing one.
+- **Keep the default configuration.** `ProptestConfig::with_cases(n)` overrides the
+  `PROPTEST_CASES` environment variable, so a test that sets it cannot be run with more cases
+  without an edit; limit cases only when each one is expensive.
+- **Keep a counterexample as a unit test.** When `proptest` finds a failure, add a named unit
+  test with the failing input. Do not commit `proptest-regressions/` files.
+- **Prove the test can fail.** Break the code under test by hand, check that the property
+  catches it, then revert.
 
 ## Changelog
 
