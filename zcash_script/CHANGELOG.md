@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   length of the shortest push of an item, which is `const` and needs no `Push`.
 - `pq::InputScript`, an owned PQ input script built from its arguments and body, and
   `pq::InputScriptError`.
+- `pq::PushError`, which `pq::Push::new` returns.
 - `pq::single_key_body` and `pq::threshold_body`, which build the single-key body of ZIP 273 and a
   threshold body from keys given as bytes and the scheme's `pq::SchemeSizes`, and
   `pq::parse_single_key_body` and `pq::parse_threshold_body`, which read them back. They refuse a

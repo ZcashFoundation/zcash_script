@@ -22,7 +22,7 @@ const MAX_PUSHDATA2: usize = u16::MAX as usize;
 // Every push fits an `OP_PUSHDATA2` length.
 const _: () = assert!(Push::MAX_SIZE <= u16::MAX as usize);
 
-/// An error building a PQ input script or one of its pushes.
+/// An error building a PQ input script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InputScriptError {
@@ -52,9 +52,15 @@ pub enum InputScriptError {
         /// The encoded script's length.
         len: usize,
     },
-    /// An item is longer than [`Push::MAX_SIZE`].
+}
+
+/// An error building a [`Push`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PushError {
+    /// The item is longer than [`Push::MAX_SIZE`].
     #[error("PQ push is {len} bytes, more than {}", Push::MAX_SIZE)]
-    PushTooLong {
+    TooLong {
         /// The item's length.
         len: usize,
     },
@@ -84,10 +90,10 @@ impl Push {
     ///
     /// # Errors
     ///
-    /// [`InputScriptError::PushTooLong`] if `item` is longer than [`Push::MAX_SIZE`].
-    pub fn new(item: Vec<u8>) -> Result<Self, InputScriptError> {
+    /// [`PushError::TooLong`] if `item` is longer than [`Push::MAX_SIZE`].
+    pub fn new(item: Vec<u8>) -> Result<Self, PushError> {
         if item.len() > Self::MAX_SIZE {
-            Err(InputScriptError::PushTooLong { len: item.len() })
+            Err(PushError::TooLong { len: item.len() })
         } else {
             Ok(Self(item))
         }
@@ -340,7 +346,7 @@ mod tests {
     fn pushes_are_bounded() {
         assert_eq!(
             Push::new(vec![0; Push::MAX_SIZE + 1]),
-            Err(InputScriptError::PushTooLong {
+            Err(PushError::TooLong {
                 len: Push::MAX_SIZE + 1
             })
         );
