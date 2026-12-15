@@ -61,3 +61,5 @@ bounded-vec = "0.9"
 
 # Tests
 libfuzzer-sys = "0.4"
+# Without the defaults, which add process forking and timeouts that the tests do not use.
+proptest = { version = "1.11", default-features = false, features = ["std"] }
