@@ -120,6 +120,10 @@ use crate::{
     script, signature, Opcode,
 };
 
+mod push;
+
+pub use push::{InputScript, InputScriptError, Push};
+
 /// `OP_CHECKPQSIG` `(sig pubkey -- bool)`: checks a PQ signature, pushing whether it signed.
 ///
 /// A failure at any of the three PQ checking opcodes names the opcode as

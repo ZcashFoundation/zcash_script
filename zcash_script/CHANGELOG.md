@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `OP_CHECKPQSIGADD`, with conversions to and from their bytes and the `PossiblyBad` opcodes the
   parser decodes them as.
 - `pq::MAX_INPUT_PUSHES`, the most items a PQ input script may push.
+- `pq::Push`, one item of a PQ input script, which may exceed the 520-byte limit of
+  `opcode::PushValue`, with its shortest encoding and a decoder.
+- `pq::InputScript`, an owned PQ input script built from its arguments and body, and
+  `pq::InputScriptError`.
 
 ## [0.7.0] - 2026-12-14
 

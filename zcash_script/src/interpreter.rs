@@ -416,6 +416,11 @@ impl<T: StackItem> Stack<T> {
         self.items.len()
     }
 
+    /// Returns the elements of the stack, bottom first.
+    pub(crate) fn into_items(self) -> Vec<T> {
+        self.items
+    }
+
     /// Returns an iterator over the stack.
     fn iter(&self) -> Iter<'_, T> {
         self.items.iter()
