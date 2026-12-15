@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   threshold body from keys given as bytes, and `pq::parse_single_key_body` and
   `pq::parse_threshold_body`, which read them back. A threshold body is ZIP 48 Revision 1's only when
   its keys are distinct and sorted, which these leave to the caller. Also `pq::BodyError` and
-  `pq::ThresholdBody`.
+  `pq::ThresholdBody`, whose `to_body` builds the body back.
 
 ## [0.7.0] - 2026-12-14
 

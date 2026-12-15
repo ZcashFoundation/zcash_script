@@ -87,6 +87,13 @@ impl ThresholdBody {
     pub fn public_keys(&self) -> &[Vec<u8>] {
         &self.public_keys
     }
+
+    /// The body that [`parse_threshold_body`] read this from: [`threshold_body`] of the same
+    /// threshold and keys, in the same order.
+    pub fn to_body(&self) -> script::Code {
+        threshold_body(self.threshold, &self.public_keys)
+            .expect("only `parse_threshold_body` makes one, from a body the builder accepts")
+    }
 }
 
 /// The shortest push of the key at `index`, which must be 1 to 520 bytes.
@@ -135,8 +142,6 @@ pub fn single_key_body(public_key: &[u8]) -> Result<script::Code, BodyError> {
 /// The counts are checked before any key is encoded, so the body built is never much larger
 /// than [`MAX_BODY_BYTES`].
 ///
-/// # Errors
-///
 /// - [`BodyError::TooFewKeys`] for fewer than two keys.
 /// - [`BodyError::TooManyKeys`] for more than 200 keys, which would run more than 201
 ///   operations.
@@ -145,7 +150,10 @@ pub fn single_key_body(public_key: &[u8]) -> Result<script::Code, BodyError> {
 /// - [`BodyError::KeySize`] for the first key that is empty or longer than 520 bytes.
 /// - [`BodyError::Body`] if [`check_body`] refuses the body, which long keys can make longer
 ///   than [`MAX_BODY_BYTES`].
-pub fn threshold_body(threshold: u8, public_keys: &[&[u8]]) -> Result<script::Code, BodyError> {
+pub fn threshold_body<K: AsRef<[u8]>>(
+    threshold: u8,
+    public_keys: &[K],
+) -> Result<script::Code, BodyError> {
     let count = public_keys.len();
     if count < 2 {
         Err(BodyError::TooFewKeys { count })
@@ -166,7 +174,7 @@ pub fn threshold_body(threshold: u8, public_keys: &[&[u8]]) -> Result<script::Co
                 } else {
                     CheckOpcode::SigAdd
                 };
-                push_key(index, key).map(|push| [push, check.into()])
+                push_key(index, key.as_ref()).map(|push| [push, check.into()])
             })
             .collect::<Result<Vec<_>, _>>()?;
         checked(script::Component(
@@ -352,6 +360,11 @@ mod tests {
             let parsed = parse_threshold_body(&body.0).unwrap();
             assert_eq!(parsed.threshold(), threshold);
             assert_eq!(parsed.public_keys(), &keys[..]);
+            assert_eq!(parsed.to_body().0, body.0);
+            assert_eq!(
+                threshold_body(threshold, &keys).map(|b| b.0),
+                Ok(body.0.clone())
+            );
             assert_eq!(parse_single_key_body(&body.0), None);
         }
     }
@@ -387,7 +400,7 @@ mod tests {
             );
         }
         assert_eq!(
-            threshold_body(1, &[&two[0], &[]]).err(),
+            threshold_body(1, &[&two[0][..], &[]]).err(),
             Some(BodyError::KeySize { index: 1, len: 0 })
         );
         // No input runs more than twenty checks with a signature, however many keys there are.
