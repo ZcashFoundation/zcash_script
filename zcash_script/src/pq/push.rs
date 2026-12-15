@@ -251,9 +251,12 @@ impl InputScript {
         arguments: &[A],
         body: &script::Code,
     ) -> Result<Vec<u8>, InputScriptError> {
-        checked_len(arguments, &body.0).map(|len| {
+        // `AsRef` need not return the same slice each time, so each argument is resolved once,
+        // and the slices that are checked are the ones written.
+        let arguments: Vec<&[u8]> = arguments.iter().map(AsRef::as_ref).collect();
+        checked_len(&arguments, &body.0).map(|len| {
             let mut script = Vec::with_capacity(len);
-            for item in arguments.iter().map(AsRef::as_ref).chain([&body.0[..]]) {
+            for item in arguments.iter().copied().chain([&body.0[..]]) {
                 write_item(item, &mut script);
             }
             script
@@ -491,6 +494,38 @@ mod tests {
                 len: MAX_INPUT_SCRIPT_BYTES + 1
             })
         );
+    }
+
+    /// An argument whose `as_ref` is empty twice, then longer than any push.
+    struct Shifting {
+        calls: core::cell::Cell<usize>,
+        long: Vec<u8>,
+    }
+
+    impl AsRef<[u8]> for Shifting {
+        fn as_ref(&self) -> &[u8] {
+            let calls = self.calls.get();
+            self.calls.set(calls + 1);
+            if calls < 2 {
+                &[]
+            } else {
+                &self.long
+            }
+        }
+    }
+
+    /// `encode` checks, sizes, and writes the same slice of each argument, however its `as_ref`
+    /// behaves.
+    #[test]
+    fn encoding_reads_each_argument_once() {
+        let shifting = Shifting {
+            calls: core::cell::Cell::new(0),
+            long: vec![0; usize::from(u16::MAX) + 1],
+        };
+        let body = drop_then_true();
+        let encoded = InputScript::encode(&[shifting], &body).unwrap();
+        assert_eq!(encoded, InputScript::encode(&[[0u8; 0]], &body).unwrap());
+        assert!(InputScript::parse(&encoded).is_ok());
     }
 
     /// Reading applies every rule of a scan, and the argument limit that only a spend would
