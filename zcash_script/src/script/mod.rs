@@ -525,7 +525,7 @@ impl core::fmt::Display for Raw {
 mod tests {
     use alloc::vec::Vec;
 
-    use super::Component;
+    use super::{Code, Component, Evaluable as _};
     use crate::{
         opcode::{PossiblyBad, PushValue},
         test_gen::Rng,
@@ -698,5 +698,56 @@ mod tests {
         for count in refined {
             assert!((CASES / 4..CASES * 9 / 10).contains(&count), "{refined:?}");
         }
+    }
+
+    /// A script read from the chain serializes back to the bytes it was parsed from,
+    /// non-minimal pushes and bad opcodes included, as `Component<PossiblyBad>` and as each
+    /// stricter type that accepts it. `push_value::tests::every_push_encoding_round_trips`
+    /// pins this for one push; this pins it for every script of up to two bytes and for drawn
+    /// sequences of opcodes.
+    #[test]
+    fn chain_scripts_serialize_to_the_bytes_they_were_parsed_from() {
+        fn check(bytes: &[u8]) -> bool {
+            let code = Code(bytes.to_vec());
+            if let Ok(script) = Component::<Opcode>::parse(&code) {
+                assert_eq!(script.to_bytes(), bytes);
+            }
+            if let Ok(script) = Component::<PushValue>::parse(&code) {
+                assert_eq!(script.to_bytes(), bytes);
+            }
+            match Component::<PossiblyBad>::parse(&code) {
+                Ok(script) => {
+                    assert_eq!(script.to_bytes(), bytes, "{script:?}");
+                    assert_eq!(script.byte_len(), bytes.len(), "{script:?}");
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        let mut short = 0;
+        check(&[]);
+        for first in 0..=u8::MAX {
+            short += usize::from(check(&[first]));
+            for second in 0..=u8::MAX {
+                short += usize::from(check(&[first, second]));
+            }
+        }
+
+        let mut rng = Rng::new(0x5eed_0003);
+        let mut drawn = 0;
+        for _ in 0..CASES {
+            let mut bytes = (0..rng.below(9))
+                .flat_map(|_| any_opcode_bytes(&mut rng))
+                .collect::<Vec<_>>();
+            // Sometimes cut the last push short, or leave a push opcode with nothing after it.
+            if rng.chance(1, 8) {
+                bytes.truncate(rng.below(bytes.len() + 1));
+            }
+            drawn += usize::from(check(&bytes));
+        }
+        // Scripts that do not parse are not covered by the law; enough must parse to test it.
+        assert!(short > 20_000, "{short} short scripts parsed");
+        assert!(drawn > CASES / 10, "{drawn} drawn scripts parsed");
     }
 }
