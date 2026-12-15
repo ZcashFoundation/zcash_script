@@ -319,9 +319,6 @@ pub fn parse_threshold_body(body: &[u8], sizes: SchemeSizes) -> Option<Threshold
 
 #[cfg(test)]
 mod tests {
-    use alloc::{vec, vec::Vec};
-    use core::num::NonZeroUsize;
-
     use super::*;
     use crate::{
         interpreter::NullSignatureChecker,
@@ -330,6 +327,7 @@ mod tests {
             MAX_BODY_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
         },
     };
+    use alloc::{vec, vec::Vec};
 
     const OP_NUMEQUAL: u8 = 0x9c;
 
@@ -346,10 +344,7 @@ mod tests {
 
     /// A scheme whose keys are `key_len` bytes, with signatures of the largest argument.
     fn sizes(key_len: usize) -> SchemeSizes {
-        SchemeSizes {
-            public_key_bytes: key_len,
-            signature_bytes: NonZeroUsize::new(MAX_ARGUMENT_BYTES).unwrap(),
-        }
+        SchemeSizes::new(key_len, MAX_ARGUMENT_BYTES).unwrap()
     }
 
     /// The sizes of Bonsai, ZIP 273's scheme 1: 40-byte keys and 7,812-byte signatures.
@@ -632,10 +627,7 @@ mod tests {
         let key = [7; BONSAI_KEY_BYTES];
         let body = single_key_body(&key, bonsai()).unwrap().0;
         let threshold = threshold_body(1, &[key, key], bonsai()).unwrap().0;
-        let too_long = SchemeSizes {
-            public_key_bytes: BONSAI_KEY_BYTES,
-            signature_bytes: NonZeroUsize::new(MAX_ARGUMENT_BYTES + 1).unwrap(),
-        };
+        let too_long = SchemeSizes::new(BONSAI_KEY_BYTES, MAX_ARGUMENT_BYTES + 1).unwrap();
         let expected = Some(BodyError::SignatureSize {
             len: MAX_ARGUMENT_BYTES + 1,
         });

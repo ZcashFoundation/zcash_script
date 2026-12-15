@@ -222,6 +222,22 @@ pub struct SchemeSizes {
     pub signature_bytes: NonZeroUsize,
 }
 
+impl SchemeSizes {
+    /// The sizes of a scheme whose keys are `public_key_bytes` long and whose signatures are
+    /// `signature_bytes` long, or `None` if `signature_bytes` is 0.
+    ///
+    /// It is `const`, so a scheme can name its sizes in a constant.
+    pub const fn new(public_key_bytes: usize, signature_bytes: usize) -> Option<Self> {
+        match NonZeroUsize::new(signature_bytes) {
+            Some(signature_bytes) => Some(Self {
+                public_key_bytes,
+                signature_bytes,
+            }),
+            None => None,
+        }
+    }
+}
+
 /// Checks the signatures and absolute locktimes of a PQ spend.
 ///
 /// The PQ evaluator calls [`SignatureChecker::check_signature`] for [`OP_CHECKPQSIG`],
@@ -1143,6 +1159,12 @@ mod tests {
         public_key_bytes: 0,
         signature_bytes: NonZeroUsize::MIN,
     };
+
+    #[test]
+    fn scheme_sizes_refuse_empty_signatures() {
+        assert_eq!(SchemeSizes::new(0, 1), Some(SIZES));
+        assert_eq!(SchemeSizes::new(40, 0), None);
+    }
 
     /// The shortest push of a `length`-byte payload of `0x01` bytes.
     fn push_len(length: usize) -> Vec<u8> {
