@@ -48,6 +48,7 @@ thiserror.workspace = true
 [dev-dependencies]
 hex = { workspace = true, features = ["std"] }
 lazy_static.workspace = true
+proptest.workspace = true
 
 [target.'cfg(linux)'.dev-dependencies]
 libfuzzer-sys.workspace = true

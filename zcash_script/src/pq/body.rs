@@ -322,6 +322,8 @@ mod tests {
     use alloc::{vec, vec::Vec};
     use core::num::NonZeroUsize;
 
+    use proptest::{bool, collection::vec as vec_of, option, prelude::*, sample::select};
+
     use super::*;
     use crate::{
         interpreter::NullSignatureChecker,
@@ -329,6 +331,7 @@ mod tests {
             eval_script, script_commitment, InputScript, SignatureChecker, SpendingInput,
             MAX_BODY_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY,
         },
+        test_gen::{arb_item, arb_push_encoding, arb_pushed},
     };
 
     const OP_NUMEQUAL: u8 = 0x9c;
@@ -750,5 +753,197 @@ mod tests {
             })
             .collect();
         assert_eq!(spend(arguments, body), Ok(true));
+    }
+
+    /// A key of `len` bytes, the scheme's size, or now and then an item of up to 40 bytes, which
+    /// is mostly of another size; its one-byte values are weighted towards those that a
+    /// small-number opcode pushes.
+    fn arb_key(len: usize) -> BoxedStrategy<Vec<u8>> {
+        prop_oneof![
+            63 => vec_of(any::<u8>(), len),
+            1 => arb_item(BONSAI_KEY_BYTES),
+        ]
+        .boxed()
+    }
+
+    /// The key size of a drawn scheme: Bonsai's, or any size up to it.
+    fn arb_key_len() -> impl Strategy<Value = usize> {
+        prop_oneof![Just(BONSAI_KEY_BYTES), 1..=BONSAI_KEY_BYTES]
+    }
+
+    /// What may follow a body: nothing, mostly, or one more opcode.
+    fn arb_trailing(one_in: u32) -> impl Strategy<Value = Option<u8>> {
+        option::weighted(
+            1.0 / f64::from(one_in),
+            select(vec![0x00, 0x51, 0x75, OP_CHECKPQSIG]),
+        )
+    }
+
+    /// One key of a drawn threshold body, how it is pushed, and how it is checked.
+    #[derive(Debug, Clone)]
+    struct KeyCheck {
+        key: Vec<u8>,
+        key_push: Vec<u8>,
+        /// A checking opcode in place of the one the template uses at this position.
+        wrong_check: Option<u8>,
+    }
+
+    /// The keys of a drawn threshold body, mostly of `key_len` bytes. Each key is mostly pushed
+    /// the shortest way and checked with the opcode the template uses at its position.
+    fn arb_checks(key_len: usize) -> impl Strategy<Value = Vec<KeyCheck>> {
+        prop_oneof![
+            15 => 2..=22usize,
+            1 => select(vec![0, 1, MAX_KEYS, MAX_KEYS + 1]),
+        ]
+        .prop_flat_map(move |count| {
+            vec_of(
+                (
+                    arb_pushed(arb_key(key_len), 31, 1),
+                    option::weighted(
+                        1.0 / 64.0,
+                        select(vec![
+                            OP_CHECKPQSIG,
+                            OP_CHECKPQSIGVERIFY,
+                            OP_CHECKPQSIGADD,
+                            0xac,
+                        ]),
+                    ),
+                ),
+                count,
+            )
+            .prop_map(|checks| {
+                checks
+                    .into_iter()
+                    .map(|((key, key_push), wrong_check)| KeyCheck {
+                        key,
+                        key_push,
+                        wrong_check,
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    /// The threshold of a drawn threshold body, and its push. The threshold is mostly in
+    /// 0 to 22, and its number is mostly encoded minimally and pushed the shortest way.
+    fn arb_threshold() -> impl Strategy<Value = (i64, Vec<u8>)> {
+        (
+            prop_oneof![15 => 0..=22i64, 1 => select(vec![-1, 255, 256])],
+            bool::weighted(1.0 / 16.0),
+        )
+            .prop_flat_map(|(threshold, redundant_sign_byte)| {
+                let mut number = num::serialize(threshold);
+                if redundant_sign_byte {
+                    // The same number with a redundant sign byte, which is not minimal.
+                    number.push(0x00);
+                }
+                (Just(threshold), arb_push_encoding(&number, 7, 1))
+            })
+    }
+
+    proptest! {
+        /// `parse_single_key_body` accepts exactly the bodies that `single_key_body` builds for
+        /// a scheme, and rebuilding from what it reads gives back its input:
+        /// `parse_single_key_body(b, s) == Some(k)` implies `single_key_body(&k, s) == Ok(b)`.
+        /// Drawn bodies vary the key, its push encoding, the checking opcode, what follows,
+        /// and whether the scheme's key size is the key's.
+        #[test]
+        fn single_key_parsing_accepts_only_what_the_builder_builds(
+            (key, key_push) in arb_pushed(arb_item(MAX_KEY_BYTES + 1), 1, 1),
+            wrong_key_size in bool::weighted(1.0 / 8.0),
+            check_opcode in prop_oneof![
+                3 => Just(OP_CHECKPQSIG),
+                1 => select(vec![OP_CHECKPQSIGVERIFY, OP_CHECKPQSIGADD, 0xac, 0x51]),
+            ],
+            trailing in arb_trailing(8),
+        ) {
+            let mut exp_body = key_push;
+            exp_body.push(check_opcode);
+            exp_body.extend(trailing);
+            let scheme = sizes(key.len() + usize::from(wrong_key_size));
+            let parsed = parse_single_key_body(&exp_body, scheme);
+            if let Some(parsed) = &parsed {
+                let rebuilt = single_key_body(parsed, scheme).map(|built| built.0);
+                prop_assert_eq!(rebuilt, Ok(exp_body.clone()));
+            }
+            let exp_parsed = single_key_body(&key, scheme)
+                .ok()
+                .filter(|built| built.0 == exp_body)
+                .map(|_| key);
+            prop_assert_eq!(parsed, exp_parsed);
+        }
+
+        /// `parse_threshold_body` accepts exactly the bodies that `threshold_body` builds for a
+        /// scheme, and rebuilding from what it reads gives back its input:
+        /// `parse_threshold_body(b, s) == Some(t)` implies `t.to_body() == b`. Drawn bodies
+        /// follow the template, so that many are valid, and vary the number of keys, each key
+        /// and its push encoding, each checking opcode, the threshold, its number encoding and
+        /// its push encoding, the final opcode, what follows, and now and then a key of another
+        /// size than the scheme's.
+        #[test]
+        fn threshold_parsing_accepts_only_what_the_builder_builds(
+            (key_len, checks) in arb_key_len().prop_flat_map(|len| (Just(len), arb_checks(len))),
+            (threshold, threshold_push) in arb_threshold(),
+            final_opcode in prop_oneof![
+                15 => Just(OP_NUMEQUAL),
+                1 => select(vec![0x9d, 0x87, OP_CHECKPQSIG]),
+            ],
+            trailing in arb_trailing(32),
+        ) {
+            let mut exp_body = Vec::new();
+            for (index, KeyCheck { key_push, wrong_check, .. }) in checks.iter().enumerate() {
+                exp_body.extend_from_slice(key_push);
+                exp_body.push(wrong_check.unwrap_or(if index == 0 {
+                    OP_CHECKPQSIG
+                } else {
+                    OP_CHECKPQSIGADD
+                }));
+            }
+            exp_body.extend(threshold_push);
+            exp_body.push(final_opcode);
+            exp_body.extend(trailing);
+            let keys = checks
+                .into_iter()
+                .map(|check| check.key)
+                .collect::<Vec<_>>();
+
+            let scheme = sizes(key_len);
+            let parsed = parse_threshold_body(&exp_body, scheme);
+            if let Some(parsed) = &parsed {
+                prop_assert_eq!(&parsed.to_body().0, &exp_body);
+            }
+            let exp_parsed = u8::try_from(threshold).ok().and_then(|threshold| {
+                threshold_body(threshold, &refs(&keys), scheme)
+                    .ok()
+                    .filter(|built| built.0 == exp_body)
+                    .map(|_| ThresholdBody {
+                        threshold,
+                        public_keys: keys.clone(),
+                        sizes: scheme,
+                    })
+            });
+            prop_assert_eq!(parsed, exp_parsed);
+        }
+    }
+
+    /// The round trip above, on every single-key body of up to two bytes: exactly the keys
+    /// that `OP_1NEGATE` and `OP_1` to `OP_16` push.
+    #[test]
+    fn short_single_key_bodies_parse_only_as_built() {
+        let mut parsed = 0;
+        for first in 0..=u8::MAX {
+            for second in 0..=u8::MAX {
+                let body = [first, second];
+                if let Some(key) = parse_single_key_body(&body, sizes(1)) {
+                    parsed += 1;
+                    assert_eq!(
+                        single_key_body(&key, sizes(1)).map(|built| built.0),
+                        Ok(body.to_vec())
+                    );
+                }
+            }
+            assert_eq!(parse_single_key_body(&[first], sizes(1)), None);
+        }
+        assert_eq!(parsed, 17);
     }
 }

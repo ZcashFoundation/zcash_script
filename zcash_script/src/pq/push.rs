@@ -247,10 +247,13 @@ mod tests {
     use alloc::{vec, vec::Vec};
     use core::num::NonZeroUsize;
 
+    use proptest::{collection::vec as vec_of, option, prelude::*, sample::select};
+
     use super::*;
     use crate::{
         interpreter::NullSignatureChecker,
         pq::{check_tests, eval_script, script_commitment, SchemeSizes},
+        test_gen::{arb_item, arb_pushed},
     };
 
     /// Items at each boundary of the encodings, with the prefix each is pushed with.
@@ -421,5 +424,115 @@ mod tests {
         Push(drop_then_true().0).write_to(&mut bytes);
         assert!(SpendingInput::scan(&bytes).is_ok());
         assert_eq!(InputScript::parse(&bytes), Err(Error::PushSize));
+    }
+
+    /// An item to push, now and then one long enough that only `OP_PUSHDATA2` or
+    /// `OP_PUSHDATA4` can carry it, or too long for a push.
+    fn arb_pq_item() -> BoxedStrategy<Vec<u8>> {
+        prop_oneof![
+            31 => arb_item(usize::MAX),
+            1 => select(vec![
+                MAX_ARGUMENT_BYTES,
+                Push::MAX_SIZE,
+                Push::MAX_SIZE + 1,
+                0x10000,
+            ])
+            .prop_map(|len| vec![0x2a; len]),
+        ]
+        .boxed()
+    }
+
+    /// What follows a push: nothing, a byte or two, or another push.
+    fn arb_rest() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            Just(Vec::new()),
+            vec_of(any::<u8>(), 1..=2),
+            arb_item(0x50).prop_map(|item| check_tests::push(&item)),
+        ]
+    }
+
+    proptest! {
+        /// `Push::decode` accepts exactly the shortest encoding of each item, and encoding what
+        /// it decodes gives back the bytes it read: `decode(b) == Ok((p, rest))` implies
+        /// `encode(p) ++ rest == b`. The item is pushed with an opcode drawn from all those that
+        /// can carry it, so the decoder sees encodings that are not minimal.
+        #[test]
+        fn push_decoding_accepts_only_canonical_encodings(
+            (exp_item, encoding) in arb_pushed(arb_pq_item(), 1, 1),
+            rest in arb_rest(),
+        ) {
+            let exp_bytes = [&encoding[..], &rest].concat();
+            let canonical = encoding == check_tests::push(&exp_item);
+            match Push::decode(&exp_bytes, Push::MAX_SIZE) {
+                Ok((push, decoded_rest)) => {
+                    prop_assert!(canonical && exp_item.len() <= Push::MAX_SIZE);
+                    prop_assert_eq!(push.value(), &exp_item[..]);
+                    let mut encoded = Vec::new();
+                    push.write_to(&mut encoded);
+                    prop_assert_eq!(push.encoded_len(), encoded.len());
+                    encoded.extend_from_slice(decoded_rest);
+                    prop_assert_eq!(encoded, exp_bytes);
+                }
+                Err(_) => prop_assert!(!canonical || exp_item.len() > Push::MAX_SIZE),
+            }
+        }
+
+        /// `InputScript::parse` accepts an input script exactly when each push is the shortest,
+        /// and serializing what it parses gives back its input: `parse(b) == Ok(s)` implies
+        /// `s.to_bytes() == b`.
+        #[test]
+        fn input_script_parsing_accepts_only_canonical_encodings(
+            exp_pushes in vec_of(arb_pushed(arb_item(usize::MAX), 7, 1), 1..=5),
+            invalid_suffix in option::weighted(
+                1.0 / 16.0,
+                // A byte that is not a push, or a push opcode with nothing after it.
+                select(vec![0x50, 0x61, 0x75, 0xba, 0x01, 0x4b, 0x4c, 0x4d, 0x4e]),
+            ),
+        ) {
+            let mut exp_bytes = exp_pushes
+                .iter()
+                .flat_map(|(_, encoding)| encoding.iter().copied())
+                .collect::<Vec<_>>();
+            exp_bytes.extend(invalid_suffix);
+            let canonical = invalid_suffix.is_none()
+                && exp_pushes
+                    .iter()
+                    .all(|(item, encoding)| *encoding == check_tests::push(item));
+            match InputScript::parse(&exp_bytes) {
+                Ok(script) => {
+                    prop_assert!(canonical);
+                    prop_assert_eq!(script.to_bytes(), exp_bytes.clone());
+                    prop_assert_eq!(script.encoded_len(), exp_bytes.len());
+                    let (body, arguments) = exp_pushes.split_last().expect("at least one push");
+                    prop_assert_eq!(script.body(), &body.0[..]);
+                    prop_assert!(script
+                        .arguments()
+                        .iter()
+                        .map(Push::value)
+                        .eq(arguments.iter().map(|(item, _)| &item[..])));
+                }
+                Err(_) => prop_assert!(!canonical),
+            }
+        }
+    }
+
+    /// The round trip above, on every input of up to two bytes that decodes.
+    #[test]
+    fn short_push_decodings_round_trip() {
+        let check = |bytes: &[u8]| {
+            if let Ok((push, rest)) = Push::decode(bytes, Push::MAX_SIZE) {
+                let mut encoded = Vec::new();
+                push.write_to(&mut encoded);
+                encoded.extend_from_slice(rest);
+                assert_eq!(encoded, bytes);
+            }
+        };
+        check(&[]);
+        for first in 0..=u8::MAX {
+            check(&[first]);
+            for second in 0..=u8::MAX {
+                check(&[first, second]);
+            }
+        }
     }
 }

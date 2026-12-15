@@ -520,3 +520,217 @@ impl core::fmt::Display for Raw {
         write!(f, "{}", self.to_asm(true))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use proptest::{collection::vec as vec_of, prelude::*};
+
+    use super::{Code, Component, Evaluable as _};
+    use crate::{
+        opcode::{PossiblyBad, PushValue},
+        test_gen::arb_item,
+        Opcode,
+    };
+
+    /// The longest script the tests draw, in opcodes.
+    const MAX_OPCODES: usize = 8;
+
+    /// An encoding of one opcode whose leading byte is drawn from `leading_bytes`. A push opcode
+    /// that gives a length carries an item of a drawn length, so its encoding is minimal or not
+    /// by chance; a length of up to 520 bytes keeps the push valid. A disabled opcode is drawn
+    /// too, and does not parse.
+    fn arb_opcode_encoding(leading_bytes: BoxedStrategy<u8>) -> impl Strategy<Value = Vec<u8>> {
+        leading_bytes.prop_flat_map(|byte| {
+            let item = match byte {
+                0x01..=0x4b => vec_of(any::<u8>(), usize::from(byte)).boxed(),
+                0x4c => arb_item(0xff),
+                0x4d | 0x4e => arb_item(0x208),
+                _ => Just(Vec::new()).boxed(),
+            };
+            item.prop_map(move |item| {
+                let len = u32::try_from(item.len())
+                    .expect("at most 520 bytes")
+                    .to_le_bytes();
+                let prefix: &[u8] = match byte {
+                    0x4c => &len[..1],
+                    0x4d => &len[..2],
+                    0x4e => &len[..],
+                    _ => &[],
+                };
+                [&[byte][..], prefix, &item].concat()
+            })
+        })
+    }
+
+    /// The encoding of an opcode that parses, and the opcode it parses to.
+    fn arb_parsed_opcode(
+        leading_bytes: BoxedStrategy<u8>,
+    ) -> impl Strategy<Value = (Vec<u8>, PossiblyBad)> {
+        arb_opcode_encoding(leading_bytes).prop_filter_map(
+            "disabled opcodes do not parse",
+            |bytes| match PossiblyBad::parse(&bytes) {
+                (Ok(op), []) => Some((bytes.clone(), op)),
+                _ => None,
+            },
+        )
+    }
+
+    /// Any opcode that parses, bad opcodes included.
+    fn arb_opcode() -> impl Strategy<Value = PossiblyBad> {
+        arb_parsed_opcode(any::<u8>().boxed()).prop_map(|(_, op)| op)
+    }
+
+    /// An opcode that is not bad.
+    fn arb_good_opcode() -> impl Strategy<Value = Opcode> {
+        arb_opcode().prop_filter_map("bad opcode", |op| match op {
+            PossiblyBad::Good(op) => Some(op),
+            PossiblyBad::Bad(_) => None,
+        })
+    }
+
+    /// A push: `OP_0`, a push that gives a length, `OP_1NEGATE`, or `OP_1` to `OP_16`.
+    fn arb_push_value() -> impl Strategy<Value = PushValue> {
+        arb_parsed_opcode(prop_oneof![0x00..=0x4fu8, 0x51..=0x60u8].boxed()).prop_filter_map(
+            "only pushes are drawn",
+            |(_, op)| match op {
+                PossiblyBad::Good(Opcode::PushValue(push)) => Some(push),
+                _ => None,
+            },
+        )
+    }
+
+    fn arb_pushes() -> impl Strategy<Value = Component<PushValue>> {
+        vec_of(arb_push_value(), 0..=MAX_OPCODES).prop_map(Component)
+    }
+
+    fn arb_opcodes() -> impl Strategy<Value = Component<Opcode>> {
+        vec_of(arb_good_opcode(), 0..=MAX_OPCODES).prop_map(Component)
+    }
+
+    fn arb_chain_script() -> impl Strategy<Value = Component<PossiblyBad>> {
+        vec_of(arb_opcode(), 0..=MAX_OPCODES).prop_map(Component)
+    }
+
+    /// A chain script that is, in equal shares, any script, one of `Opcode`s only, and one of
+    /// pushes only, so that each refinement both succeeds and fails often.
+    fn arb_mixed_script() -> impl Strategy<Value = Component<PossiblyBad>> {
+        prop_oneof![
+            arb_chain_script(),
+            arb_opcodes().prop_map(|script| script.weaken()),
+            arb_pushes().prop_map(|script| script.weaken()),
+        ]
+    }
+
+    proptest! {
+        /// `weaken` is a section of `refine`: weakening a script to a looser opcode type and
+        /// refining it back gives the original, for every step and composite of steps along
+        /// `PushValue` -> `Opcode` -> `PossiblyBad`.
+        #[test]
+        fn refine_after_weaken_is_the_identity(
+            exp_pushes in arb_pushes(),
+            exp_opcodes in arb_opcodes(),
+            exp_script in arb_chain_script(),
+        ) {
+            prop_assert_eq!(
+                exp_pushes.weaken::<Opcode>().refine::<PushValue>(),
+                Ok(exp_pushes.clone())
+            );
+            prop_assert_eq!(
+                exp_pushes.weaken::<PossiblyBad>().refine::<PushValue>(),
+                Ok(exp_pushes.clone())
+            );
+            prop_assert_eq!(
+                exp_pushes
+                    .weaken::<Opcode>()
+                    .weaken::<PossiblyBad>()
+                    .refine::<PushValue>(),
+                Ok(exp_pushes.clone())
+            );
+            prop_assert_eq!(
+                exp_opcodes.weaken::<PossiblyBad>().refine::<Opcode>(),
+                Ok(exp_opcodes.clone())
+            );
+            prop_assert_eq!(exp_script.refine::<PossiblyBad>(), Ok(exp_script.clone()));
+        }
+
+        /// The converse: `refine` succeeds exactly when every opcode is of the stricter type,
+        /// and then weakening its result gives back its input. With the law above, the stricter
+        /// type is exactly the image of `weaken`.
+        #[test]
+        fn weaken_after_refine_is_the_identity(exp_script in arb_mixed_script()) {
+            let all_good = exp_script.0.iter().all(|op| matches!(op, PossiblyBad::Good(_)));
+            let all_pushes = exp_script
+                .0
+                .iter()
+                .all(|op| matches!(op, PossiblyBad::Good(Opcode::PushValue(_))));
+
+            match exp_script.refine::<Opcode>() {
+                Ok(opcodes) => {
+                    prop_assert!(all_good);
+                    prop_assert_eq!(&opcodes.weaken::<PossiblyBad>(), &exp_script);
+                    match opcodes.refine::<PushValue>() {
+                        Ok(pushes) => {
+                            prop_assert!(all_pushes);
+                            prop_assert_eq!(pushes.weaken::<Opcode>(), opcodes);
+                        }
+                        Err(_) => prop_assert!(!all_pushes),
+                    }
+                }
+                Err(_) => prop_assert!(!all_good),
+            }
+            match exp_script.refine::<PushValue>() {
+                Ok(pushes) => {
+                    prop_assert!(all_pushes);
+                    prop_assert_eq!(&pushes.weaken::<PossiblyBad>(), &exp_script);
+                }
+                Err(_) => prop_assert!(!all_pushes),
+            }
+        }
+
+        /// A script read from the chain serializes back to the bytes it was parsed from,
+        /// non-minimal pushes and bad opcodes included, as `Component<PossiblyBad>` and as each
+        /// stricter type that accepts it. `push_value::tests::every_push_encoding_round_trips`
+        /// pins this for one push; this pins it for sequences of opcodes.
+        #[test]
+        fn chain_scripts_serialize_to_the_bytes_they_were_parsed_from(
+            encodings in vec_of(arb_parsed_opcode(any::<u8>().boxed()), 0..=MAX_OPCODES),
+        ) {
+            let exp_bytes = encodings
+                .iter()
+                .flat_map(|(encoding, _)| encoding.iter().copied())
+                .collect::<Vec<_>>();
+            let code = Code(exp_bytes.clone());
+            let script = Component::<PossiblyBad>::parse(&code);
+            prop_assert!(script.is_ok(), "{:?}", script);
+            let script = script.expect("checked above");
+            prop_assert_eq!(script.to_bytes(), exp_bytes.clone());
+            prop_assert_eq!(script.byte_len(), exp_bytes.len());
+            if let Ok(script) = Component::<Opcode>::parse(&code) {
+                prop_assert_eq!(script.to_bytes(), exp_bytes.clone());
+            }
+            if let Ok(script) = Component::<PushValue>::parse(&code) {
+                prop_assert_eq!(script.to_bytes(), exp_bytes);
+            }
+        }
+    }
+
+    /// The round trip above, on every script of up to two bytes that parses, so on every
+    /// one-byte opcode and every short push, whatever comes after it.
+    #[test]
+    fn short_chain_scripts_serialize_to_the_bytes_they_were_parsed_from() {
+        let check = |bytes: &[u8]| {
+            if let Ok(script) = Component::<PossiblyBad>::parse(&Code(bytes.to_vec())) {
+                assert_eq!(script.to_bytes(), bytes, "{script:?}");
+            }
+        };
+        check(&[]);
+        for first in 0..=u8::MAX {
+            check(&[first]);
+            for second in 0..=u8::MAX {
+                check(&[first, second]);
+            }
+        }
+    }
+}
