@@ -1,5 +1,11 @@
 #[cfg(feature = "signature-validation")]
-use secp256k1::{ecdsa, Message, PublicKey, Secp256k1};
+use secp256k1::{ecdsa, Message, PublicKey, Secp256k1, VerifyOnly};
+
+#[cfg(feature = "signature-validation")]
+lazy_static::lazy_static! {
+    // CHECKMULTISIG can try several keys per signature. Share one context across all checks.
+    static ref SECP: Secp256k1<VerifyOnly> = Secp256k1::verification_only();
+}
 
 #[cfg_attr(not(feature = "signature-validation"), allow(dead_code))]
 pub(crate) struct PubKey<'a>(pub(crate) &'a [u8]);
@@ -29,8 +35,7 @@ impl PubKey<'_> {
             // libsecp256k1's ECDSA verification requires lower-S signatures, which are
             // not required by consensus in Zcash, so normalize them first.
             normalized_sig.normalize_s();
-            let secp = Secp256k1::verification_only();
-            secp.verify_ecdsa(&Message::from_digest(*hash), &normalized_sig, &pubkey)
+            SECP.verify_ecdsa(&Message::from_digest(*hash), &normalized_sig, &pubkey)
                 .is_ok()
         } else {
             false

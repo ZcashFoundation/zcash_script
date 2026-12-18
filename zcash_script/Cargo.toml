@@ -28,7 +28,7 @@ descriptor = ["dep:bip32", "dep:hex", "hex/alloc", "dep:secp256k1"]
 ## Whether to allow ECDSA signature validation. If disabled, `CallbackTransactionSignatureChecker`
 ## still carries the sighash callback and checks lock times, but doesn't implement
 ## `SignatureChecker`, so only the `NullSignatureChecker` can run legacy scripts.
-signature-validation = ["dep:secp256k1"]
+signature-validation = ["dep:secp256k1", "dep:lazy_static", "lazy_static/spin_no_std"]
 std = []
 test-dependencies = ["dep:hex", "dep:lazy_static", "hex/std"]
 

@@ -392,6 +392,46 @@ mod tests {
         assert_eq!(ret, Ok(true));
     }
 
+    #[cfg(feature = "signature-validation")]
+    #[test]
+    fn high_s_verifies_unless_low_s_is_required() {
+        use crate::{interpreter, script, signature};
+
+        // The first signature from SCRIPT_SIG with s replaced by the curve order minus s.
+        // Keep the same r and SIGHASH_ALL byte.
+        let high_s = hex::decode(concat!(
+            "3046022100d2ab3e6258fe244fa442cfb38f6cef9ac9a18c54e70b2f508e83fa87e20d0405",
+            "022100f11526b8ade216bc7ce2f85caf1ba505d742bb8016fe1a04cf29dd6cdff770ad",
+            "01",
+        ))
+        .unwrap();
+        let mut sig = AUTHORED_SCRIPT.sig.clone();
+        // The first push is the CHECKMULTISIG dummy.
+        sig.0[1] = pv::push_value(&high_s).unwrap();
+        let script = script::Raw::from_raw_parts(sig.to_bytes(), SCRIPT_PUBKEY.to_bytes());
+        let checker = CallbackTransactionSignatureChecker {
+            sighash: &sighash,
+            lock_time: 2410374,
+            is_final: true,
+        };
+        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+
+        let permissive = script.eval(flags, &checker);
+        let strict = script.eval(flags | Flags::LowS, &checker);
+
+        assert_eq!(permissive, Ok(true));
+        assert!(matches!(
+            strict,
+            Err((
+                script::ComponentType::Redeem,
+                script::Error::Interpreter(
+                    _,
+                    interpreter::Error::SignatureEncoding(signature::Error::SigHighS)
+                )
+            ))
+        ));
+    }
+
     #[test]
     fn it_fails_with_null_checker() {
         let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
