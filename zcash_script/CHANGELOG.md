@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+## [0.7.1-keystone.0] - 2026-12-17
+
+### Changed
+
+- This Keystone backport of `zcash_script 0.7.1` uses `secp256k1 0.29` and `bip32 =0.6.0-pre.1`.
+
+### Fixed
+
+- The `descriptor` feature enables the `hex` allocation support it uses.
+
 ## [0.7.1] - 2026-12-15
 
 ### Added
